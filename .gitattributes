@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.sh text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.bin binary
+*.png binary
+*.jpg binary
+dist/hawkes_arm64 binary

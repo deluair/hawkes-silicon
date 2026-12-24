@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+build/
+*.o
+.DS_Store
+data/raw_cache/
+assets/_*.png

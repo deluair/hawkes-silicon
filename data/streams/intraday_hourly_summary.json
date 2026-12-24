@@ -1,0 +1,489 @@
+{
+  "date_utc": "2026-12-23",
+  "symbols": {
+    "BTCUSDT": [
+      {
+        "hour_utc": 0,
+        "raw_trades": 330606,
+        "burst_agg_events": 35399,
+        "tied_fraction": 0.8929296290134753,
+        "buy_agg_fraction": 0.528602502895562,
+        "quote_volume_usdt": 87335920.4487798,
+        "raw_rate_per_sec": 91.835,
+        "agg_rate_per_sec": 9.833055555555555
+      },
+      {
+        "hour_utc": 1,
+        "raw_trades": 290071,
+        "burst_agg_events": 28867,
+        "tied_fraction": 0.9004860895645879,
+        "buy_agg_fraction": 0.5145321647556033,
+        "quote_volume_usdt": 64228638.611681,
+        "raw_rate_per_sec": 80.57527777777777,
+        "agg_rate_per_sec": 8.018611111111111
+      },
+      {
+        "hour_utc": 2,
+        "raw_trades": 343349,
+        "burst_agg_events": 35780,
+        "tied_fraction": 0.8957937719165395,
+        "buy_agg_fraction": 0.47825600894354386,
+        "quote_volume_usdt": 93037143.64206019,
+        "raw_rate_per_sec": 95.37472222222222,
+        "agg_rate_per_sec": 9.938888888888888
+      },
+      {
+        "hour_utc": 3,
+        "raw_trades": 208244,
+        "burst_agg_events": 21361,
+        "tied_fraction": 0.8974275245746556,
+        "buy_agg_fraction": 0.5058751931089368,
+        "quote_volume_usdt": 41148814.70517869,
+        "raw_rate_per_sec": 57.845555555555556,
+        "agg_rate_per_sec": 5.933611111111111
+      },
+      {
+        "hour_utc": 4,
+        "raw_trades": 135299,
+        "burst_agg_events": 16577,
+        "tied_fraction": 0.8774852547709501,
+        "buy_agg_fraction": 0.5416540990529046,
+        "quote_volume_usdt": 31540760.9435952,
+        "raw_rate_per_sec": 37.58305555555555,
+        "agg_rate_per_sec": 4.604722222222223
+      },
+      {
+        "hour_utc": 5,
+        "raw_trades": 112850,
+        "burst_agg_events": 14716,
+        "tied_fraction": 0.8696045157688592,
+        "buy_agg_fraction": 0.49238923620549063,
+        "quote_volume_usdt": 25346615.8622645,
+        "raw_rate_per_sec": 31.34722222222222,
+        "agg_rate_per_sec": 4.087777777777778
+      },
+      {
+        "hour_utc": 6,
+        "raw_trades": 118699,
+        "burst_agg_events": 12564,
+        "tied_fraction": 0.8941599689969503,
+        "buy_agg_fraction": 0.5424227952881248,
+        "quote_volume_usdt": 18248201.903885998,
+        "raw_rate_per_sec": 32.971944444444446,
+        "agg_rate_per_sec": 3.49
+      },
+      {
+        "hour_utc": 7,
+        "raw_trades": 132017,
+        "burst_agg_events": 19002,
+        "tied_fraction": 0.8560704763059023,
+        "buy_agg_fraction": 0.5896747710767287,
+        "quote_volume_usdt": 46030438.9350715,
+        "raw_rate_per_sec": 36.67138888888889,
+        "agg_rate_per_sec": 5.278333333333333
+      },
+      {
+        "hour_utc": 8,
+        "raw_trades": 121763,
+        "burst_agg_events": 12872,
+        "tied_fraction": 0.894293786238728,
+        "buy_agg_fraction": 0.5643256681168427,
+        "quote_volume_usdt": 33572180.9647003,
+        "raw_rate_per_sec": 33.823055555555555,
+        "agg_rate_per_sec": 3.5755555555555554
+      },
+      {
+        "hour_utc": 9,
+        "raw_trades": 137006,
+        "burst_agg_events": 14212,
+        "tied_fraction": 0.8962738586182986,
+        "buy_agg_fraction": 0.6375598086124402,
+        "quote_volume_usdt": 27899691.192645498,
+        "raw_rate_per_sec": 38.05722222222222,
+        "agg_rate_per_sec": 3.9477777777777776
+      },
+      {
+        "hour_utc": 10,
+        "raw_trades": 118561,
+        "burst_agg_events": 12806,
+        "tied_fraction": 0.8919956140350878,
+        "buy_agg_fraction": 0.5630954240199906,
+        "quote_volume_usdt": 24337551.9954538,
+        "raw_rate_per_sec": 32.93361111111111,
+        "agg_rate_per_sec": 3.5572222222222223
+      },
+      {
+        "hour_utc": 11,
+        "raw_trades": 91631,
+        "burst_agg_events": 12759,
+        "tied_fraction": 0.8607661246316709,
+        "buy_agg_fraction": 0.5352300337017007,
+        "quote_volume_usdt": 29178550.747899,
+        "raw_rate_per_sec": 25.453055555555554,
+        "agg_rate_per_sec": 3.5441666666666665
+      },
+      {
+        "hour_utc": 12,
+        "raw_trades": 113984,
+        "burst_agg_events": 13713,
+        "tied_fraction": 0.8797013589745839,
+        "buy_agg_fraction": 0.5616568219937286,
+        "quote_volume_usdt": 27070949.142909102,
+        "raw_rate_per_sec": 31.662222222222223,
+        "agg_rate_per_sec": 3.8091666666666666
+      },
+      {
+        "hour_utc": 13,
+        "raw_trades": 241516,
+        "burst_agg_events": 28762,
+        "tied_fraction": 0.8809142289298801,
+        "buy_agg_fraction": 0.4963145817397956,
+        "quote_volume_usdt": 67317542.62057701,
+        "raw_rate_per_sec": 67.08777777777777,
+        "agg_rate_per_sec": 7.989444444444445
+      },
+      {
+        "hour_utc": 14,
+        "raw_trades": 330415,
+        "burst_agg_events": 41086,
+        "tied_fraction": 0.8756559952060142,
+        "buy_agg_fraction": 0.49384218468578106,
+        "quote_volume_usdt": 90537303.7241705,
+        "raw_rate_per_sec": 91.78194444444445,
+        "agg_rate_per_sec": 11.412777777777778
+      },
+      {
+        "hour_utc": 15,
+        "raw_trades": 352410,
+        "burst_agg_events": 37901,
+        "tied_fraction": 0.8924545059859424,
+        "buy_agg_fraction": 0.4973747394527849,
+        "quote_volume_usdt": 88077724.1655854,
+        "raw_rate_per_sec": 97.89166666666667,
+        "agg_rate_per_sec": 10.528055555555556
+      },
+      {
+        "hour_utc": 16,
+        "raw_trades": 227225,
+        "burst_agg_events": 22988,
+        "tied_fraction": 0.8988355103334155,
+        "buy_agg_fraction": 0.5136157995475901,
+        "quote_volume_usdt": 52144071.0109213,
+        "raw_rate_per_sec": 63.11805555555556,
+        "agg_rate_per_sec": 6.385555555555555
+      },
+      {
+        "hour_utc": 17,
+        "raw_trades": 214607,
+        "burst_agg_events": 24880,
+        "tied_fraction": 0.8840712748012637,
+        "buy_agg_fraction": 0.5870176848874598,
+        "quote_volume_usdt": 45067301.8041639,
+        "raw_rate_per_sec": 59.613055555555555,
+        "agg_rate_per_sec": 6.911111111111111
+      },
+      {
+        "hour_utc": 18,
+        "raw_trades": 118873,
+        "burst_agg_events": 14455,
+        "tied_fraction": 0.8784070260448213,
+        "buy_agg_fraction": 0.5173296437218955,
+        "quote_volume_usdt": 17375902.6604153,
+        "raw_rate_per_sec": 33.02027777777778,
+        "agg_rate_per_sec": 4.0152777777777775
+      },
+      {
+        "hour_utc": 19,
+        "raw_trades": 114019,
+        "burst_agg_events": 12089,
+        "tied_fraction": 0.8939816520198565,
+        "buy_agg_fraction": 0.4993796012904293,
+        "quote_volume_usdt": 24246462.7821683,
+        "raw_rate_per_sec": 31.671944444444446,
+        "agg_rate_per_sec": 3.3580555555555556
+      },
+      {
+        "hour_utc": 20,
+        "raw_trades": 94967,
+        "burst_agg_events": 14408,
+        "tied_fraction": 0.8482930733104479,
+        "buy_agg_fraction": 0.5183231538034425,
+        "quote_volume_usdt": 32061854.602846302,
+        "raw_rate_per_sec": 26.379722222222224,
+        "agg_rate_per_sec": 4.002222222222223
+      },
+      {
+        "hour_utc": 21,
+        "raw_trades": 142493,
+        "burst_agg_events": 14152,
+        "tied_fraction": 0.9006891614967858,
+        "buy_agg_fraction": 0.5071368004522329,
+        "quote_volume_usdt": 35066489.815553,
+        "raw_rate_per_sec": 39.58138888888889,
+        "agg_rate_per_sec": 3.931111111111111
+      },
+      {
+        "hour_utc": 22,
+        "raw_trades": 165752,
+        "burst_agg_events": 15232,
+        "tied_fraction": 0.9081091516793263,
+        "buy_agg_fraction": 0.5542935924369747,
+        "quote_volume_usdt": 35912271.175337,
+        "raw_rate_per_sec": 46.04222222222222,
+        "agg_rate_per_sec": 4.231111111111111
+      },
+      {
+        "hour_utc": 23,
+        "raw_trades": 124556,
+        "burst_agg_events": 11302,
+        "tied_fraction": 0.9092689976315684,
+        "buy_agg_fraction": 0.5059281543089719,
+        "quote_volume_usdt": 30680474.0057911,
+        "raw_rate_per_sec": 34.59888888888889,
+        "agg_rate_per_sec": 3.1394444444444445
+      }
+    ],
+    "ETHUSDT": [
+      {
+        "hour_utc": 0,
+        "raw_trades": 209741,
+        "burst_agg_events": 26294,
+        "tied_fraction": 0.8746400305139697,
+        "buy_agg_fraction": 0.5359777896097969,
+        "quote_volume_usdt": 37568896.606582,
+        "raw_rate_per_sec": 58.26138888888889,
+        "agg_rate_per_sec": 7.303888888888889
+      },
+      {
+        "hour_utc": 1,
+        "raw_trades": 178368,
+        "burst_agg_events": 24878,
+        "tied_fraction": 0.8605291337523197,
+        "buy_agg_fraction": 0.4416351796768229,
+        "quote_volume_usdt": 28579808.619161,
+        "raw_rate_per_sec": 49.54666666666667,
+        "agg_rate_per_sec": 6.910555555555556
+      },
+      {
+        "hour_utc": 2,
+        "raw_trades": 180824,
+        "burst_agg_events": 29835,
+        "tied_fraction": 0.8350099268345288,
+        "buy_agg_fraction": 0.4782302664655606,
+        "quote_volume_usdt": 36375684.161817,
+        "raw_rate_per_sec": 50.22888888888889,
+        "agg_rate_per_sec": 8.2875
+      },
+      {
+        "hour_utc": 3,
+        "raw_trades": 127072,
+        "burst_agg_events": 16041,
+        "tied_fraction": 0.8737713561709596,
+        "buy_agg_fraction": 0.47758867901003677,
+        "quote_volume_usdt": 18905486.324952997,
+        "raw_rate_per_sec": 35.297777777777775,
+        "agg_rate_per_sec": 4.4558333333333335
+      },
+      {
+        "hour_utc": 4,
+        "raw_trades": 123844,
+        "burst_agg_events": 15668,
+        "tied_fraction": 0.8734930516864094,
+        "buy_agg_fraction": 0.38109522593821804,
+        "quote_volume_usdt": 28498509.762631997,
+        "raw_rate_per_sec": 34.40111111111111,
+        "agg_rate_per_sec": 4.352222222222222
+      },
+      {
+        "hour_utc": 5,
+        "raw_trades": 110936,
+        "burst_agg_events": 12421,
+        "tied_fraction": 0.8880425474376887,
+        "buy_agg_fraction": 0.4562434586587231,
+        "quote_volume_usdt": 21853041.358363,
+        "raw_rate_per_sec": 30.815555555555555,
+        "agg_rate_per_sec": 3.450277777777778
+      },
+      {
+        "hour_utc": 6,
+        "raw_trades": 93954,
+        "burst_agg_events": 12628,
+        "tied_fraction": 0.8656030142730939,
+        "buy_agg_fraction": 0.39333227747861893,
+        "quote_volume_usdt": 15325532.925477002,
+        "raw_rate_per_sec": 26.098333333333333,
+        "agg_rate_per_sec": 3.5077777777777777
+      },
+      {
+        "hour_utc": 7,
+        "raw_trades": 113159,
+        "burst_agg_events": 14372,
+        "tied_fraction": 0.8730005832552714,
+        "buy_agg_fraction": 0.4114249930420262,
+        "quote_volume_usdt": 26809192.186744004,
+        "raw_rate_per_sec": 31.433055555555555,
+        "agg_rate_per_sec": 3.9922222222222223
+      },
+      {
+        "hour_utc": 8,
+        "raw_trades": 78076,
+        "burst_agg_events": 9778,
+        "tied_fraction": 0.874774255523535,
+        "buy_agg_fraction": 0.48394354673757417,
+        "quote_volume_usdt": 12673739.510648001,
+        "raw_rate_per_sec": 21.68777777777778,
+        "agg_rate_per_sec": 2.716111111111111
+      },
+      {
+        "hour_utc": 9,
+        "raw_trades": 56189,
+        "burst_agg_events": 6688,
+        "tied_fraction": 0.8809888232362783,
+        "buy_agg_fraction": 0.5290071770334929,
+        "quote_volume_usdt": 7763567.3891590005,
+        "raw_rate_per_sec": 15.608055555555556,
+        "agg_rate_per_sec": 1.8577777777777778
+      },
+      {
+        "hour_utc": 10,
+        "raw_trades": 61696,
+        "burst_agg_events": 8653,
+        "tied_fraction": 0.8597617310965232,
+        "buy_agg_fraction": 0.5539119380561655,
+        "quote_volume_usdt": 10498169.022139,
+        "raw_rate_per_sec": 17.137777777777778,
+        "agg_rate_per_sec": 2.403611111111111
+      },
+      {
+        "hour_utc": 11,
+        "raw_trades": 63430,
+        "burst_agg_events": 10931,
+        "tied_fraction": 0.8276813444954201,
+        "buy_agg_fraction": 0.6829201353947488,
+        "quote_volume_usdt": 11194940.612604,
+        "raw_rate_per_sec": 17.619444444444444,
+        "agg_rate_per_sec": 3.036388888888889
+      },
+      {
+        "hour_utc": 12,
+        "raw_trades": 69357,
+        "burst_agg_events": 11540,
+        "tied_fraction": 0.8336265067189572,
+        "buy_agg_fraction": 0.35199306759098786,
+        "quote_volume_usdt": 11578146.466098,
+        "raw_rate_per_sec": 19.265833333333333,
+        "agg_rate_per_sec": 3.2055555555555557
+      },
+      {
+        "hour_utc": 13,
+        "raw_trades": 114616,
+        "burst_agg_events": 20915,
+        "tied_fraction": 0.817528246739083,
+        "buy_agg_fraction": 0.5199617499402343,
+        "quote_volume_usdt": 24913250.291631,
+        "raw_rate_per_sec": 31.837777777777777,
+        "agg_rate_per_sec": 5.809722222222222
+      },
+      {
+        "hour_utc": 14,
+        "raw_trades": 152417,
+        "burst_agg_events": 29926,
+        "tied_fraction": 0.8036623451606131,
+        "buy_agg_fraction": 0.499131190269331,
+        "quote_volume_usdt": 37063731.210953996,
+        "raw_rate_per_sec": 42.338055555555556,
+        "agg_rate_per_sec": 8.312777777777777
+      },
+      {
+        "hour_utc": 15,
+        "raw_trades": 126555,
+        "burst_agg_events": 22934,
+        "tied_fraction": 0.8187888174218121,
+        "buy_agg_fraction": 0.4951164210342723,
+        "quote_volume_usdt": 28282970.507925,
+        "raw_rate_per_sec": 35.15416666666667,
+        "agg_rate_per_sec": 6.370555555555556
+      },
+      {
+        "hour_utc": 16,
+        "raw_trades": 78410,
+        "burst_agg_events": 13246,
+        "tied_fraction": 0.8310780650180464,
+        "buy_agg_fraction": 0.5364638381398158,
+        "quote_volume_usdt": 16641842.585468002,
+        "raw_rate_per_sec": 21.780555555555555,
+        "agg_rate_per_sec": 3.6794444444444445
+      },
+      {
+        "hour_utc": 17,
+        "raw_trades": 84180,
+        "burst_agg_events": 12054,
+        "tied_fraction": 0.856817020872189,
+        "buy_agg_fraction": 0.5320225651236105,
+        "quote_volume_usdt": 19230064.345321998,
+        "raw_rate_per_sec": 23.383333333333333,
+        "agg_rate_per_sec": 3.348333333333333
+      },
+      {
+        "hour_utc": 18,
+        "raw_trades": 89655,
+        "burst_agg_events": 14359,
+        "tied_fraction": 0.8398509826666964,
+        "buy_agg_fraction": 0.6863291315551222,
+        "quote_volume_usdt": 31875962.198176,
+        "raw_rate_per_sec": 24.904166666666665,
+        "agg_rate_per_sec": 3.988611111111111
+      },
+      {
+        "hour_utc": 19,
+        "raw_trades": 53444,
+        "burst_agg_events": 7920,
+        "tied_fraction": 0.8518234380554984,
+        "buy_agg_fraction": 0.623989898989899,
+        "quote_volume_usdt": 12133405.000161,
+        "raw_rate_per_sec": 14.845555555555556,
+        "agg_rate_per_sec": 2.2
+      },
+      {
+        "hour_utc": 20,
+        "raw_trades": 54078,
+        "burst_agg_events": 9046,
+        "tied_fraction": 0.8327385025056864,
+        "buy_agg_fraction": 0.5614636303338492,
+        "quote_volume_usdt": 17544932.599917,
+        "raw_rate_per_sec": 15.021666666666667,
+        "agg_rate_per_sec": 2.512777777777778
+      },
+      {
+        "hour_utc": 21,
+        "raw_trades": 69212,
+        "burst_agg_events": 10563,
+        "tied_fraction": 0.847394200343876,
+        "buy_agg_fraction": 0.5137744958818518,
+        "quote_volume_usdt": 17414550.520212002,
+        "raw_rate_per_sec": 19.225555555555555,
+        "agg_rate_per_sec": 2.9341666666666666
+      },
+      {
+        "hour_utc": 22,
+        "raw_trades": 98074,
+        "burst_agg_events": 18165,
+        "tied_fraction": 0.8147910230134695,
+        "buy_agg_fraction": 0.49793559042113955,
+        "quote_volume_usdt": 33171416.716116,
+        "raw_rate_per_sec": 27.24277777777778,
+        "agg_rate_per_sec": 5.045833333333333
+      },
+      {
+        "hour_utc": 23,
+        "raw_trades": 51081,
+        "burst_agg_events": 9199,
+        "tied_fraction": 0.8199295223179327,
+        "buy_agg_fraction": 0.55212523100337,
+        "quote_volume_usdt": 11716514.726040998,
+        "raw_rate_per_sec": 14.189166666666667,
+        "agg_rate_per_sec": 2.555277777777778
+      }
+    ]
+  }
+}

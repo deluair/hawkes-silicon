@@ -1,0 +1,27 @@
+[project]
+name = "hawkes-silicon"
+version = "0.1.0"
+description = "Raw Apple Silicon ARM64+NEON univariate and bivariate exponential-kernel Hawkes self-exciting point process MLE, compensator diagnostics, and microstructure analytics."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "matplotlib>=3.9",
+    "pillow>=10.0",
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.ruff]
+line-length = 115
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

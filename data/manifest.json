@@ -1,0 +1,271 @@
+{
+  "schema_version": 1,
+  "dataset_name": "Binance Public Spot Historical Trade Streams (BTCUSDT & ETHUSDT)",
+  "trade_date_utc": "2026-12-23",
+  "generated_utc": "2026-12-24T15:07:34Z",
+  "upstream_sources": {
+    "BTCUSDT": {
+      "symbol": "BTCUSDT",
+      "date_utc": "2026-12-23",
+      "url": "https://data.binance.vision/data/spot/daily/trades/BTCUSDT/BTCUSDT-trades-2026-12-23.zip",
+      "checksum_url": "https://data.binance.vision/data/spot/daily/trades/BTCUSDT/BTCUSDT-trades-2026-12-23.zip.CHECKSUM",
+      "zip_sha256": "1a1b48f8d0f0684651c0a7e2c01040a01aabd90be56cdffc6e374a63e02e3f9e",
+      "zip_bytes": 29616640,
+      "timestamp_unit": "microseconds",
+      "total_daily_raw_trades": 4380913,
+      "total_daily_tied_intervals": 3893030,
+      "daily_tied_fraction": 0.8886346039363493,
+      "total_daily_quote_volume_usdt": 1067462857.4636537
+    },
+    "ETHUSDT": {
+      "symbol": "ETHUSDT",
+      "date_utc": "2026-12-23",
+      "url": "https://data.binance.vision/data/spot/daily/trades/ETHUSDT/ETHUSDT-trades-2026-12-23.zip",
+      "checksum_url": "https://data.binance.vision/data/spot/daily/trades/ETHUSDT/ETHUSDT-trades-2026-12-23.zip.CHECKSUM",
+      "zip_sha256": "d130ed90ab551d183b2fa0732afa3b4b5d8a978e71771c0ee677497ffd31f4da",
+      "zip_bytes": 19115940,
+      "timestamp_unit": "microseconds",
+      "total_daily_raw_trades": 2438368,
+      "total_daily_tied_intervals": 2070314,
+      "daily_tied_fraction": 0.849057586491287,
+      "total_daily_quote_volume_usdt": 517613355.6483
+    }
+  },
+  "pinned_files": {
+    "btcusdt_us_open_raw.bin": {
+      "file": "data/streams/btcusdt_us_open_raw.bin",
+      "bytes": 3720224,
+      "sha256": "a9e5bbb2579a0c54a4e1bf8252c75ea8cc9529bb7470083237483276a82497d4",
+      "n_events": 232512,
+      "T_sec": 1800.0,
+      "t0_epoch_us": 1798036200000000,
+      "n_tied_intervals": 204241,
+      "tied_fraction": 0.8784143545896753,
+      "buy_initiated_fraction": 0.4744744357280484,
+      "mean_interarrival_sec": 0.007739862333394979,
+      "median_interarrival_sec": 0.0
+    },
+    "btcusdt_us_open_agg.bin": {
+      "file": "data/streams/btcusdt_us_open_agg.bin",
+      "bytes": 452368,
+      "sha256": "6f128d112d4448f517fe7838e81af1f3fc6055531644b9a2968401dbd0193d09",
+      "n_events": 28271,
+      "T_sec": 1800.0,
+      "t0_epoch_us": 1798036200000000,
+      "n_tied_intervals": 0,
+      "tied_fraction": 0.0,
+      "buy_initiated_fraction": 0.5078702557390966,
+      "mean_interarrival_sec": 0.06365769830208702,
+      "median_interarrival_sec": 0.0048249999999967486
+    },
+    "btcusdt_us_open_jitter.bin": {
+      "file": "data/streams/btcusdt_us_open_jitter.bin",
+      "bytes": 3720224,
+      "sha256": "a313140b15d75e15f56f4c8ed7aeb9ed400db85b4081ff48b7eac89f49678fef",
+      "n_events": 232512,
+      "T_sec": 1800.0,
+      "t0_epoch_us": 1798036200000000,
+      "n_tied_intervals": 0,
+      "tied_fraction": 0.0,
+      "buy_initiated_fraction": 0.4744744357280484,
+      "mean_interarrival_sec": 0.007739862333394979,
+      "median_interarrival_sec": 4.34782663205624e-08
+    },
+    "btcusdt_asia_agg.bin": {
+      "file": "data/streams/btcusdt_asia_agg.bin",
+      "bytes": 234880,
+      "sha256": "7a2821ed50d3e08d64b60e32141bf41b9c6e8f78c78b4a1f73dc0d4bd0807efe",
+      "n_events": 14678,
+      "T_sec": 1800.0,
+      "t0_epoch_us": 1797993000000000,
+      "n_tied_intervals": 0,
+      "tied_fraction": 0.0,
+      "buy_initiated_fraction": 0.5443520915656084,
+      "mean_interarrival_sec": 0.12261773836615113,
+      "median_interarrival_sec": 0.007354000000077576
+    },
+    "btcusdt_24h_5min_slices.bin": {
+      "file": "data/streams/btcusdt_24h_5min_slices.bin",
+      "bytes": 820600,
+      "sha256": "875cafa380212cdce4e0013f13d5db01653fbfd458d481a7180c4e7562d1b2a2",
+      "total_events": 51286,
+      "slices": [
+        {
+          "hour_utc": 0,
+          "offset": 0,
+          "count": 3686,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 1,
+          "offset": 3686,
+          "count": 2400,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 2,
+          "offset": 6086,
+          "count": 4691,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 3,
+          "offset": 10777,
+          "count": 3264,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 4,
+          "offset": 14041,
+          "count": 1599,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 5,
+          "offset": 15640,
+          "count": 1922,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 6,
+          "offset": 17562,
+          "count": 1010,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 7,
+          "offset": 18572,
+          "count": 1746,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 8,
+          "offset": 20318,
+          "count": 1282,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 9,
+          "offset": 21600,
+          "count": 1688,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 10,
+          "offset": 23288,
+          "count": 2246,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 11,
+          "offset": 25534,
+          "count": 1211,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 12,
+          "offset": 26745,
+          "count": 1178,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 13,
+          "offset": 27923,
+          "count": 1319,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 14,
+          "offset": 29242,
+          "count": 2141,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 15,
+          "offset": 31383,
+          "count": 5154,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 16,
+          "offset": 36537,
+          "count": 2898,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 17,
+          "offset": 39435,
+          "count": 2221,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 18,
+          "offset": 41656,
+          "count": 1922,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 19,
+          "offset": 43578,
+          "count": 1106,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 20,
+          "offset": 44684,
+          "count": 1193,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 21,
+          "offset": 45877,
+          "count": 1377,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 22,
+          "offset": 47254,
+          "count": 2346,
+          "T_sec": 300.0
+        },
+        {
+          "hour_utc": 23,
+          "offset": 49600,
+          "count": 1686,
+          "T_sec": 300.0
+        }
+      ]
+    },
+    "ethusdt_us_open_raw.bin": {
+      "file": "data/streams/ethusdt_us_open_raw.bin",
+      "bytes": 1540592,
+      "sha256": "1b67fe982f71d3b01ce4f6fb508ec4ea10962dfbbc320046187577ab911bae5c",
+      "n_events": 96285,
+      "T_sec": 1800.0,
+      "t0_epoch_us": 1798036200000000,
+      "n_tied_intervals": 76094,
+      "tied_fraction": 0.7903078393087117,
+      "buy_initiated_fraction": 0.40483979851482577,
+      "mean_interarrival_sec": 0.018693533328486556,
+      "median_interarrival_sec": 0.0
+    },
+    "ethusdt_us_open_agg.bin": {
+      "file": "data/streams/ethusdt_us_open_agg.bin",
+      "bytes": 323088,
+      "sha256": "0d2c7b84e3c74bd069f8c1b17a7ba7b4c355ad3d8b36b4fadccd7df85114e155",
+      "n_events": 20191,
+      "T_sec": 1800.0,
+      "t0_epoch_us": 1798036200000000,
+      "n_tied_intervals": 0,
+      "tied_fraction": 0.0,
+      "buy_initiated_fraction": 0.4931900351641821,
+      "mean_interarrival_sec": 0.08914750683506686,
+      "median_interarrival_sec": 0.003116000000002117
+    },
+    "intraday_hourly_summary.json": {
+      "file": "data/streams/intraday_hourly_summary.json",
+      "bytes": 16334,
+      "sha256": "b756a97e81ec8c6c95cf62177b4f32c1f0a7ffdbf44986f8107853012ead760e"
+    }
+  }
+}
