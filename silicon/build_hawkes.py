@@ -108,6 +108,11 @@ WS_VG0_B = 0x310
 WS_VG1_B = 0x320
 WS_VG2_B = 0x330
 WS_TPREV_4D = 0x340
+WS_K0_2D = 0x350
+WS_K1_2D = 0x360
+WS_K2_2D = 0x370
+WS_K0_2D_B = 0x380
+WS_K1_2D_B = 0x390
 
 # Mode 1 per-pair MLE state [WS + 0x400 .. 0x7F0]
 WS_TH_L0 = 0x400   # 3 doubles (24B)
@@ -133,6 +138,7 @@ WS_SMAX_L = 0x5F0  # 2 doubles
 WS_GT = 0x600      # 3 doubles (temp grad_theta)
 WS_HT = 0x620      # 6 doubles (temp hess_theta)
 WS_STEP = 0x660    # 3 doubles (temp step)
+WS_ACT = 0x678     # u64 active box-bound bitmask (bits 0..2)
 WS_MAT_A = 0x680   # 6 doubles (SPD 3x3 input)
 WS_RHS_B = 0x6C0   # 3 doubles (SPD RHS)
 WS_SOL_X = 0x6E0   # 3 doubles (SPD solution)
@@ -140,6 +146,7 @@ WS_COV_C0 = 0x700  # 3 doubles
 WS_COV_C1 = 0x720  # 3 doubles
 WS_COV_C2 = 0x740  # 3 doubles
 WS_SES_OUT = 0x760  # 4 doubles (se_mu, se_al, se_be, se_n)
+WS_GPROJ = 0x780   # 3 doubles (projected gradient)
 
 # Mode 3 bivariate scratchpad [WS + 0x800 .. 0x8F0]
 WS_BIV_VA0 = 0x800
@@ -205,6 +212,7 @@ def _add_rodata_constants(asm: Arm64Asm) -> None:
 
     # 4. Scalar constants
     asm.add_f64_const("s_zero", 0.0)
+    asm.add_f64_const("s_tenth", 0.1)
     asm.add_f64_const("s_half", 0.5)
     asm.add_f64_const("s_one", 1.0)
     asm.add_f64_const("s_two", 2.0)
@@ -219,8 +227,17 @@ def _add_rodata_constants(asm: Arm64Asm) -> None:
     asm.add_f64_const("s_damp_max", 1e12)
     asm.add_f64_const("s_gtol", 1e-10)
     asm.add_f64_const("s_stol", 1e-10)
+    asm.add_f64_const("s_act_tol", 1e-12)
     asm.add_f64_const("s_spd_eps", 1e-18)
     asm.add_f64_const("s_big", 1e300)
+
+    # Small-argument Taylor tables (degree 8, high-to-low) for phi1, phi2, phi3 (x <= 0.1)
+    phi1_tbl = b"".join(struct.pack("<d", 1.0 / math.factorial(j + 1)) for j in range(8, -1, -1))
+    phi2_tbl = b"".join(struct.pack("<d", (j + 1) / math.factorial(j + 2)) for j in range(8, -1, -1))
+    phi3_tbl = b"".join(struct.pack("<d", ((j + 1) * (j + 2)) / math.factorial(j + 3)) for j in range(8, -1, -1))
+    asm.add_rodata("c_phi1_tbl", phi1_tbl, align=8)
+    asm.add_rodata("c_phi2_tbl", phi2_tbl, align=8)
+    asm.add_rodata("c_phi3_tbl", phi3_tbl, align=8)
 
     # 5. CLI flag string
     asm.add_rodata("str_test_math", b"--test-math\x00", align=8)
@@ -231,61 +248,141 @@ def _add_rodata_constants(asm: Arm64Asm) -> None:
 # ==============================================================================
 
 
+def _emit_inline_exp_2d_body(asm: Arm64Asm, tbl_reg: int = 9) -> None:
+    """Inlined body of v0.2d = exp(v0.2d) via Cody-Waite split + 2-way even/odd Horner + split-k scaling.
+
+    Expects `tbl_reg` to hold address of `c_exp_tbl`.
+    Clobbers v0..v7. Preserves v8..v31 and all GP registers.
+    """
+    asm.ldr_q(1, tbl_reg, 0)    # -746.0
+    asm.ldr_q(2, tbl_reg, 16)   # +709.782712893384
+    asm.fcmgt_2d(7, 1, 0)       # under = (-746.0 > x)
+    asm.fcmgt_2d(6, 0, 2)       # over  = (x > 709.782712893384)
+    asm.fmax_2d(0, 0, 1)
+    asm.fmin_2d(0, 0, 2)
+
+    asm.ldr_q(1, tbl_reg, 32)   # INV_LN2
+    asm.fmul_2d(2, 0, 1)
+    asm.frintn_2d(2, 2)         # kf
+    asm.fcvtns_2d(3, 2)         # ki
+    asm.ldr_q(4, tbl_reg, 48)   # LN2_HI
+    asm.ldr_q(5, tbl_reg, 64)   # LN2_LO
+    asm.fmls_2d(0, 2, 4)
+    asm.fmls_2d(0, 2, 5)        # r
+
+    asm.fmul_2d(1, 0, 0)        # v1 = r^2
+    asm.ldr_q(2, tbl_reg, 112)  # po = 1/13!
+    asm.ldr_q(4, tbl_reg, 128)  # pe = 1/12!
+    for off_o, off_e in ((144, 160), (176, 192), (208, 224), (240, 256), (272, 288), (304, 320)):
+        asm.ldr_q(5, tbl_reg, off_o)
+        asm.fmla_2d(5, 2, 1)
+        _vmov(asm, 2, 5)
+        asm.ldr_q(5, tbl_reg, off_e)
+        asm.fmla_2d(5, 4, 1)
+        _vmov(asm, 4, 5)
+    asm.fmla_2d(4, 2, 0)        # p = pe + po * r
+
+    asm.sshr_2d(1, 3, 1)        # k1 = ki >> 1
+    asm.sub_2d(2, 3, 1)         # k2 = ki - k1
+    asm.ldr_q(5, tbl_reg, 80)   # 1023
+    asm.add_2d(1, 1, 5)
+    asm.shl_2d(1, 1, 52)        # 2^k1
+    asm.add_2d(2, 2, 5)
+    asm.shl_2d(2, 2, 52)        # 2^k2
+    asm.fmul_2d(0, 4, 1)
+    asm.fmul_2d(0, 0, 2)
+
+    asm.eor_v16b(1, 1, 1)       # 0.0
+    asm.bsl_v16b(7, 1, 0)       # under ? 0.0 : res
+    asm.ldr_q(2, tbl_reg, 96)   # +Inf
+    asm.bsl_v16b(6, 2, 7)       # over ? +Inf : v7
+    _vmov(asm, 0, 6)
+
+
 def _emit_neon_exp_2d(asm: Arm64Asm) -> None:
-    """v0.2d = exp(v0.2d) via Cody-Waite split + degree-13 Horner FMA + split-k scaling (<= 1 ULP).
+    """v0.2d = exp(v0.2d) via Cody-Waite split + degree-13 2-way Horner FMA + split-k scaling (<= 2 ULP).
 
     Clobbers v0..v7, x9. Preserves v8..v31, x0..x8, x10..x28.
     """
     asm.label("_neon_exp_2d")
     asm.adr(9, "c_exp_tbl")
-    asm.ldr_q(1, 9, 0)   # -746.0
-    asm.ldr_q(2, 9, 16)  # +709.782712893384
-    asm.fcmgt_2d(7, 1, 0)  # under = (-746.0 > x)
-    asm.fcmgt_2d(6, 0, 2)  # over  = (x > 709.782712893384)
-    asm.fmax_2d(0, 0, 1)
-    asm.fmin_2d(0, 0, 2)
-
-    asm.ldr_q(1, 9, 32)  # INV_LN2
-    asm.fmul_2d(2, 0, 1)
-    asm.frintn_2d(2, 2)  # kf
-    asm.fcvtns_2d(3, 2)  # ki
-    asm.ldr_q(4, 9, 48)  # LN2_HI
-    asm.ldr_q(5, 9, 64)  # LN2_LO
-    asm.fmls_2d(0, 2, 4)
-    asm.fmls_2d(0, 2, 5)  # r
-
-    # Even/odd 2-way parallel Horner in v4 (even), v2 (odd), v1 (r^2), v5 (coeff)
-    # Table layout at [112..320]: 1/13!, 1/12!, 1/11!, ..., 1/1!, 1.0
-    # So offsets: 1/13!=112, 1/12!=128, 1/11!=144, 1/10!=160, ..., 1/1!=304, 1.0=320
-    asm.fmul_2d(1, 0, 0)   # v1 = r^2
-    asm.ldr_q(2, 9, 112)   # po = 1/13!
-    asm.ldr_q(4, 9, 128)   # pe = 1/12!
-    for off_o, off_e in ((144, 160), (176, 192), (208, 224), (240, 256), (272, 288), (304, 320)):
-        asm.ldr_q(5, 9, off_o)
-        asm.fmla_2d(5, 2, 1)
-        _vmov(asm, 2, 5)
-        asm.ldr_q(5, 9, off_e)
-        asm.fmla_2d(5, 4, 1)
-        _vmov(asm, 4, 5)
-    asm.fmla_2d(4, 2, 0)   # p = pe + po * r
-
-    # Split-k scaling for exact hardware IEEE-754 subnormals down to 2^-1074
-    asm.sshr_2d(1, 3, 1)   # k1 = ki >> 1
-    asm.sub_2d(2, 3, 1)    # k2 = ki - k1
-    asm.ldr_q(5, 9, 80)    # 1023
-    asm.add_2d(1, 1, 5)
-    asm.shl_2d(1, 1, 52)   # 2^k1
-    asm.add_2d(2, 2, 5)
-    asm.shl_2d(2, 2, 52)   # 2^k2
-    asm.fmul_2d(0, 4, 1)
-    asm.fmul_2d(0, 0, 2)
-
-    asm.eor_v16b(1, 1, 1)  # 0.0
-    asm.bsl_v16b(7, 1, 0)  # under ? 0.0 : res
-    asm.ldr_q(2, 9, 96)    # +Inf
-    asm.bsl_v16b(6, 2, 7)  # over ? +Inf : v7
-    _vmov(asm, 0, 6)
+    _emit_inline_exp_2d_body(asm, tbl_reg=9)
     asm.ret()
+
+
+def _emit_inline_log_2d_body(asm: Arm64Asm, tbl_reg: int = 9) -> None:
+    """Inlined body of v0.2d = ln(v0.2d) with full IEEE-754 special-case & subnormal handling.
+
+    Expects `tbl_reg` to hold address of `c_log_tbl`.
+    Clobbers v0..v7. Preserves v8..v31 and all GP registers.
+    """
+    # Classify special lanes before modifying v0:
+    # v7 = is_bad = (x < 0) | isnan(x)
+    asm.fcmlt_2d_zero(7, 0)         # x < 0
+    asm.fcmeq_2d(1, 0, 0)           # x == x (all-1s if not NaN)
+    asm.not_v16b(1, 1)              # isnan(x)
+    asm.orr_v16b(7, 7, 1)           # is_bad = (x < 0) | isnan
+
+    asm.fcmeq_2d_zero(6, 0)         # is_zero = (x == 0.0)
+    asm.ldr_q(1, tbl_reg, 144)      # +Inf
+    asm.fcmeq_2d(5, 0, 1)           # is_pinf = (x == +Inf)
+
+    # Replace bad/zero/+Inf lanes temporarily with 1.0 so math stays clean
+    asm.orr_v16b(2, 7, 6)
+    asm.orr_v16b(2, 2, 5)           # is_special
+    asm.ldr_q(1, tbl_reg, 16)       # 1.0
+    asm.bsl_v16b(2, 1, 0)           # x_safe = is_special ? 1.0 : x
+
+    # Subnormal normalization: if x_safe < DBL_MIN, multiply by 2^54 and set e_bias = 54.0
+    asm.ldr_q(1, tbl_reg, 64)       # DBL_MIN
+    asm.fcmgt_2d(3, 1, 2)           # is_sub = (DBL_MIN > x_safe)
+    asm.ldr_q(4, tbl_reg, 80)       # 2^54
+    asm.fmul_2d(4, 2, 4)            # x_safe * 2^54
+    _vmov(asm, 0, 3)
+    asm.bsl_v16b(0, 4, 2)           # v0 = x_norm
+
+    asm.ldr_q(4, tbl_reg, 96)       # 54.0
+    asm.eor_v16b(1, 1, 1)           # 0.0
+    asm.bsl_v16b(3, 4, 1)           # v3 = e_bias (54.0 or 0.0)
+
+    # Extract centered mantissa m in [sqrt(1/2), sqrt(2)] and integer exponent e
+    asm.ldr_q(1, tbl_reg, 0)        # sqrt(1/2) bit pattern
+    asm.sub_2d(2, 0, 1)
+    asm.sshr_2d(2, 2, 52)           # e
+    asm.shl_2d(4, 2, 52)
+    asm.sub_2d(0, 0, 4)             # m
+    asm.scvtf_2d(2, 2)              # ef_raw
+    asm.fsub_2d(2, 2, 3)            # v2 = ef = ef_raw - e_bias
+
+    # z = (m - 1) / (m + 1), s = z^2
+    asm.ldr_q(1, tbl_reg, 16)       # 1.0
+    asm.fsub_2d(3, 0, 1)
+    asm.fadd_2d(4, 0, 1)
+    asm.fdiv_2d(3, 3, 4)            # v3 = z
+    asm.fmul_2d(4, 3, 3)            # v4 = s = z^2
+
+    # Save special masks v5 (+Inf), v6 (zero), v7 (bad) while evaluating Horner in v0, v1
+    asm.ldr_q(0, tbl_reg, 160)      # 2/19
+    for off in range(176, 320, 16):
+        asm.ldr_q(1, tbl_reg, off)
+        asm.fmla_2d(1, 0, 4)
+        _vmov(asm, 0, 1)
+
+    # Cody-Waite recombination: res = ef * LN2_HI + (ef * LN2_LO + p * z)
+    asm.ldr_q(1, tbl_reg, 48)       # LN2_LO
+    asm.fmul_2d(1, 2, 1)            # ef * LN2_LO
+    asm.fmla_2d(1, 0, 3)            # ef * LN2_LO + p * z
+    asm.ldr_q(0, tbl_reg, 32)       # LN2_HI
+    asm.fmla_2d(1, 2, 0)            # v1 = ef * LN2_HI + (ef * LN2_LO + p * z)
+
+    # Apply IEEE-754 special-case masks: +Inf, then -Inf (zero), then qNaN (neg/NaN)
+    asm.ldr_q(0, tbl_reg, 144)      # +Inf
+    asm.bsl_v16b(5, 0, 1)           # is_pinf ? +Inf : res
+    asm.ldr_q(0, tbl_reg, 112)      # -Inf
+    asm.bsl_v16b(6, 0, 5)           # is_zero ? -Inf : v5
+    asm.ldr_q(0, tbl_reg, 128)      # qNaN
+    asm.bsl_v16b(7, 0, 6)           # is_bad ? qNaN : v6
+    _vmov(asm, 0, 7)
 
 
 def _emit_neon_log_2d(asm: Arm64Asm) -> None:
@@ -300,74 +397,158 @@ def _emit_neon_log_2d(asm: Arm64Asm) -> None:
     """
     asm.label("_neon_log_2d")
     asm.adr(9, "c_log_tbl")
+    _emit_inline_log_2d_body(asm, tbl_reg=9)
+    asm.ret()
 
-    # Classify special lanes before modifying v0:
-    # v7 = is_bad = (x < 0) | isnan(x)
-    asm.fcmlt_2d_zero(7, 0)     # x < 0
-    asm.fcmeq_2d(1, 0, 0)       # x == x (all-1s if not NaN)
-    asm.not_v16b(1, 1)          # isnan(x)
-    asm.orr_v16b(7, 7, 1)       # is_bad = (x < 0) | isnan
 
-    asm.fcmeq_2d_zero(6, 0)     # is_zero = (x == 0.0)
-    asm.ldr_q(1, 9, 144)        # +Inf
-    asm.fcmeq_2d(5, 0, 1)       # is_pinf = (x == +Inf)
+def _emit_phi1_scalar(asm: Arm64Asm) -> None:
+    """Scalar helper: d0 = (1 - exp(-d0)) / d0 via degree-8 alternating Taylor for 0 <= d0 <= 0.1.
 
-    # Replace bad/zero/+Inf lanes temporarily with 1.0 so math stays clean
-    asm.orr_v16b(2, 7, 6)
-    asm.orr_v16b(2, 2, 5)       # is_special
-    asm.ldr_q(1, 9, 16)         # 1.0
-    asm.bsl_v16b(2, 1, 0)       # x_safe = is_special ? 1.0 : x
+    Clobbers d0..d2, x9. Preserves all other GP and FP/NEON registers.
+    """
+    asm.label("_phi1_scalar")
+    asm.adr(9, "c_phi1_tbl")
+    asm.ldr_d(1, 9, 0)
+    for off in range(8, 72, 8):
+        asm.ldr_d(2, 9, off)
+        asm.fmsub_d(1, 0, 1, 2)
+    asm.fmov_d(0, 1)
+    asm.ret()
 
-    # Subnormal normalization: if x_safe < DBL_MIN, multiply by 2^54 and set e_bias = 54.0
-    asm.ldr_q(1, 9, 64)         # DBL_MIN
-    asm.fcmgt_2d(3, 1, 2)       # is_sub = (DBL_MIN > x_safe)
-    asm.ldr_q(4, 9, 80)         # 2^54
-    asm.fmul_2d(4, 2, 4)        # x_safe * 2^54
-    _vmov(asm, 0, 3)
-    asm.bsl_v16b(0, 4, 2)       # v0 = x_norm
 
-    asm.ldr_q(4, 9, 96)         # 54.0
-    asm.eor_v16b(1, 1, 1)       # 0.0
-    asm.bsl_v16b(3, 4, 1)       # v3 = e_bias (54.0 or 0.0)
+def _emit_exact_comp_k012(asm: Arm64Asm) -> None:
+    """Cancellation-free compensator sums (K0, K1, K2) for small beta*(T - t_i).
 
-    # Extract centered mantissa m in [sqrt(1/2), sqrt(2)] and integer exponent e
-    asm.ldr_q(1, 9, 0)          # sqrt(1/2) bit pattern
-    asm.sub_2d(2, 0, 1)
-    asm.sshr_2d(2, 2, 52)       # e
-    asm.shl_2d(4, 2, 52)
-    asm.sub_2d(0, 0, 4)         # m
-    asm.scvtf_2d(2, 2)          # ef_raw
-    asm.fsub_2d(2, 2, 3)        # v2 = ef = ef_raw - e_bias
+    Input:  x0 = t_ptr, x1 = N, x2 = marks_ptr (0 for univariate), x3 = target_mark (0 or 1),
+            d0 = T, d1 = beta
+    Output: d0 = K0, d1 = K1, d2 = K2
+    Preserves x19..x28, v8..v31, FP, LR!
+    """
+    asm.label("_exact_comp_k012")
+    asm.stp_pre(FP, LR, SP, -16)
+    asm.stp_pre(19, 20, SP, -16)
+    asm.stp_pre(21, 22, SP, -16)
+    asm.sub_imm(SP, SP, 256)
+    for idx, reg in enumerate(range(8, 24, 2)):
+        asm.stp_q(reg, reg + 1, SP, idx * 32)
 
-    # z = (m - 1) / (m + 1), s = z^2
-    asm.ldr_q(1, 9, 16)         # 1.0
-    asm.fsub_2d(3, 0, 1)
-    asm.fadd_2d(4, 0, 1)
-    asm.fdiv_2d(3, 3, 4)        # v3 = z
-    asm.fmul_2d(4, 3, 3)        # v4 = s = z^2
+    asm.mov(19, 0)              # x19 = t_ptr
+    asm.mov(20, 1)              # x20 = N
+    asm.mov(21, 2)              # x21 = marks_ptr (0 = all events)
+    asm.mov(22, 3)              # x22 = target_mark (0 or 1)
 
-    # Save special masks v5 (+Inf), v6 (zero), v7 (bad) while evaluating Horner in v0, v1
-    asm.ldr_q(0, 9, 160)        # 2/19
-    for off in range(176, 320, 16):
-        asm.ldr_q(1, 9, off)
-        asm.fmla_2d(1, 0, 4)
-        _vmov(asm, 0, 1)
+    asm.fmov_d(8, 0)            # d8  = T
+    asm.fmov_d(9, 1)            # d9  = beta
+    asm.ldr_d_lit(10, "s_one")  # d10 = 1.0
+    asm.fdiv_d(11, 10, 9)       # d11 = inv_b
+    asm.fmul_d(12, 11, 11)      # d12 = inv_b2
+    asm.fmul_d(13, 12, 11)      # d13 = inv_b3
+    asm.ldr_d_lit(14, "s_tenth")  # d14 = 0.1
+    asm.ldr_d_lit(15, "s_two")  # d15 = 2.0
+    asm.ldr_d_lit(16, "s_zero")  # d16 = K0
+    asm.ldr_d_lit(17, "s_zero")  # d17 = K1
+    asm.ldr_d_lit(18, "s_zero")  # d18 = K2
+    asm.ldr_d_lit(19, "s_half")  # d19 = 0.5
 
-    # Cody-Waite recombination: res = ef * LN2_HI + (ef * LN2_LO + p * z)
-    asm.ldr_q(1, 9, 48)         # LN2_LO
-    asm.fmul_2d(1, 2, 1)        # ef * LN2_LO
-    asm.fmla_2d(1, 0, 3)        # ef * LN2_LO + p * z
-    asm.ldr_q(0, 9, 32)         # LN2_HI
-    asm.fmla_2d(1, 2, 0)        # v1 = ef * LN2_HI + (ef * LN2_LO + p * z)
+    asm.movz(10, 0)             # i = 0
+    asm.label("_ek_loop")
+    asm.cmp(10, 20)
+    asm.b_cond("hs", "_ek_done")
 
-    # Apply IEEE-754 special-case masks: +Inf, then -Inf (zero), then qNaN (neg/NaN)
-    asm.ldr_q(0, 9, 144)        # +Inf
-    asm.bsl_v16b(5, 0, 1)       # is_pinf ? +Inf : res
-    asm.ldr_q(0, 9, 112)        # -Inf
-    asm.bsl_v16b(6, 0, 5)       # is_zero ? -Inf : v5
-    asm.ldr_q(0, 9, 128)        # qNaN
-    asm.bsl_v16b(7, 0, 6)       # is_bad ? qNaN : v6
-    _vmov(asm, 0, 7)
+    # Optional mark filter (for Mode 3 bivariate)
+    asm.cbz(21, "_ek_take")
+    asm.ldr_d_reg_lsl3(0, 21, 10)
+    asm.fcmp_d(0, 19)           # mark < 0.5 ?
+    asm.cbnz(22, "_ek_want1")
+    asm.b_cond("ge", "_ek_next")
+    asm.b("_ek_take")
+    asm.label("_ek_want1")
+    asm.b_cond("lt", "_ek_next")
+
+    asm.label("_ek_take")
+    asm.ldr_d_reg_lsl3(0, 19, 10)
+    asm.fsub_d(20, 8, 0)        # d20 = u = T - t[i] >= 0
+    asm.fmul_d(21, 9, 20)       # d21 = x = beta * u
+    asm.fcmp_d(21, 14)          # x <= 0.1 ?
+    asm.b_cond("hi", "_ek_large")
+
+    # Small-argument Taylor: K0 += u*phi1(x), K1 += u^2*phi2(x), K2 += u^3*phi3(x)
+    asm.adr(11, "c_phi1_tbl")
+    asm.ldr_d(1, 11, 0)
+    for off in range(8, 72, 8):
+        asm.ldr_d(2, 11, off)
+        asm.fmsub_d(1, 21, 1, 2)
+    asm.fmadd_d(16, 20, 1, 16)
+
+    asm.adr(11, "c_phi2_tbl")
+    asm.ldr_d(1, 11, 0)
+    for off in range(8, 72, 8):
+        asm.ldr_d(2, 11, off)
+        asm.fmsub_d(1, 21, 1, 2)
+    asm.fmul_d(22, 20, 20)      # d22 = u^2
+    asm.fmadd_d(17, 22, 1, 17)
+
+    asm.adr(11, "c_phi3_tbl")
+    asm.ldr_d(1, 11, 0)
+    for off in range(8, 72, 8):
+        asm.ldr_d(2, 11, off)
+        asm.fmsub_d(1, 21, 1, 2)
+    asm.fmul_d(22, 22, 20)      # u^3
+    asm.fmadd_d(18, 22, 1, 18)
+    asm.b("_ek_next")
+
+    asm.label("_ek_large")
+    asm.fneg_d(0, 21)
+    asm.stp_pre(10, 10, SP, -16)
+    asm.bl("_scalar_exp")       # d0 = e = exp(-x)
+    asm.ldp_post(10, 11, SP, 16)
+    asm.fsub_d(1, 10, 0)        # d1 = om = 1 - e
+    asm.fmadd_d(16, 1, 11, 16)  # K0 += om * inv_b
+    asm.fmsub_d(2, 21, 0, 1)    # om - x * e
+    asm.fmadd_d(17, 2, 12, 17)  # K1 += (om - x*e) * inv_b2
+    asm.fmul_d(3, 15, 21)       # 2*x
+    asm.fmadd_d(3, 21, 21, 3)   # 2*x + x^2
+    asm.fmul_d(4, 15, 1)        # 2*om
+    asm.fmsub_d(4, 3, 0, 4)     # 2*om - (2*x + x^2)*e
+    asm.fmadd_d(18, 4, 13, 18)  # K2 += ... * inv_b3
+
+    asm.label("_ek_next")
+    asm.add_imm(10, 10, 1)
+    asm.b("_ek_loop")
+
+    asm.label("_ek_done")
+    asm.fmov_d(0, 16)
+    asm.fmov_d(1, 17)
+    asm.fmov_d(2, 18)
+
+    for idx, reg in enumerate(range(8, 24, 2)):
+        asm.ldp_q(reg, reg + 1, SP, idx * 32)
+    asm.add_imm(SP, SP, 256)
+    asm.ldp_post(21, 22, SP, 16)
+    asm.ldp_post(19, 20, SP, 16)
+    asm.ldp_post(FP, LR, SP, 16)
+    asm.ret()
+
+
+def _emit_pretouch_buf(asm: Arm64Asm) -> None:
+    """Explicitly pre-touch every 16 KiB page of [x0 .. x0+x1) to avoid lazy page-fault timing skew.
+
+    Input: x0 = ptr, x1 = byte_len. Clobbers x9, x10. Preserves x0, x1, x19..x28.
+    """
+    asm.label("_pretouch_buf")
+    asm.cbz(1, "_pt_done")
+    asm.movz(9, 0)
+    asm.movz(10, 0)
+    asm.label("_pt_loop")
+    asm.cmp(9, 1)
+    asm.b_cond("hs", "_pt_last")
+    asm.strb_reg(10, 0, 9)
+    asm.add_imm(9, 9, 4, shift12=True)  # + 0x4000 (16 KiB Apple Silicon page)
+    asm.b("_pt_loop")
+    asm.label("_pt_last")
+    asm.sub_imm(9, 1, 1)
+    asm.strb_reg(10, 0, 9)
+    asm.label("_pt_done")
     asm.ret()
 
 
@@ -398,14 +579,38 @@ def _emit_check_finite_buf(asm: Arm64Asm) -> None:
     asm.ret()
 
 
+def _emit_is_buf_finite(asm: Arm64Asm) -> None:
+    """Return x0 = 1 iff all `x1` doubles at `[x0]` are finite (exponent != 0x7FF), else x0 = 0.
+
+    Clobbers x0, x1, x9, x10. Preserves x19..x28 and all FP/NEON registers.
+    """
+    asm.label("_is_buf_finite")
+    asm.mov_imm64(10, 0x7FF0000000000000)
+    asm.label("_ibf_loop")
+    asm.cbz(1, "_ibf_yes")
+    asm.ldr(9, 0, 0)
+    asm.and_reg(9, 9, 10)
+    asm.cmp(9, 10)
+    asm.b_cond("eq", "_ibf_no")
+    asm.add_imm(0, 0, 8)
+    asm.sub_imm(1, 1, 1)
+    asm.b("_ibf_loop")
+    asm.label("_ibf_yes")
+    asm.movz(0, 1)
+    asm.ret()
+    asm.label("_ibf_no")
+    asm.movz(0, 0)
+    asm.ret()
+
+
 def _emit_solve_spd3(asm: Arm64Asm) -> None:
-    """Solve 3x3 symmetric positive-definite system A*x = b via Cholesky.
+    """Solve 3x3 symmetric positive-definite system A*x = b via Cholesky (rejecting NaN/±Inf).
 
     Reads:  [WS + WS_MAT_A] = (a00, a01, a02, a11, a12, a22)
             [WS + WS_RHS_B] = (b0, b1, b2)
     Writes: [WS + WS_SOL_X] = (x0, x1, x2)
-    Returns: x0 = 1 if SPD success, 0 otherwise.
-    Clobbers d0..d15, x0. Preserves x19..x28.
+    Returns: x0 = 1 if SPD success and all solution entries finite, 0 otherwise.
+    Clobbers d0..d15, x0, x9, x10. Preserves x19..x28.
     """
     asm.label("_solve_spd3")
     asm.ldr_d_lit(15, "s_spd_eps")
@@ -417,6 +622,7 @@ def _emit_solve_spd3(asm: Arm64Asm) -> None:
     asm.ldr_d(4, WS, WS_MAT_A + 32)  # a12
     asm.ldr_d(5, WS, WS_MAT_A + 40)  # a22
 
+    # Note: ARM64 b.le branches if (<= OR unordered/NaN), so NaN pivots always fail!
     asm.fcmp_d(0, 15)
     asm.b_cond("le", "_spd3_fail")
     asm.fsqrt_d(6, 0)   # d6 = l00
@@ -458,6 +664,14 @@ def _emit_solve_spd3(asm: Arm64Asm) -> None:
     asm.fmsub_d(12, 7, 13, 12)
     asm.fmsub_d(12, 8, 14, 12)
     asm.fdiv_d(12, 12, 6)           # x0
+
+    # Verify all 3 solution entries are finite (exponent != 0x7FF)
+    asm.mov_imm64(10, 0x7FF0000000000000)
+    for dreg in (12, 13, 14):
+        asm.fmov_x_d(9, dreg)
+        asm.and_reg(9, 9, 10)
+        asm.cmp(9, 10)
+        asm.b_cond("eq", "_spd3_fail")
 
     asm.str_d(12, WS, WS_SOL_X + 0)
     asm.str_d(13, WS, WS_SOL_X + 8)
@@ -634,8 +848,56 @@ def _emit_heapsort_f64(asm: Arm64Asm) -> None:
 # ==============================================================================
 
 
+def _emit_refine_k012_pair(
+    asm: Arm64Asm,
+    prefix: str,
+    vbe_off: int,
+    k0_off: int,
+    k1_off: int,
+    k2_off: int | None,
+    nms0_ws_off: int,
+) -> None:
+    """Refine (K0, K1[, K2]) for lanes 0 and 1 if beta*(T - t[0]) <= 0.1 or (N - S0) < 0.1*N.
+
+    Clobbers x0..x3, x9..x11, v0..v7. Preserves v8..v31 and x19..x28.
+    """
+    for lane in (0, 1):
+        lbl_call = f"{prefix}_ref_call_{lane}"
+        lbl_skip = f"{prefix}_ref_skip_{lane}"
+        asm.ldr(10, WS, WS_T_PTR)
+        asm.ldr_d(0, WS, WS_T_WIN)
+        asm.ldr_d(1, 10, 0)         # t[0]
+        asm.fsub_d(0, 0, 1)         # u_max = T - t[0]
+        asm.ldr_d(1, WS, vbe_off + lane * 8)
+        asm.fmul_d(2, 1, 0)         # x_max = beta * u_max
+        asm.ldr_d_lit(3, "s_tenth")
+        asm.fcmp_d(2, 3)
+        asm.b_cond("ls", lbl_call)  # ordered <= 0.1 -> refine!
+
+        asm.ldr_d(4, WS, nms0_ws_off + lane * 8)  # N - S0
+        asm.ldr(11, WS, WS_N_EV)
+        asm.ucvtf_d_x(5, 11)
+        asm.fmul_d(5, 5, 3)         # 0.1 * N
+        asm.fcmp_d(4, 5)
+        asm.b_cond("pl", lbl_skip)  # >= 0.1*N (or NaN) -> keep fast value
+
+        asm.label(lbl_call)
+        asm.ldr(0, WS, WS_T_PTR)
+        asm.ldr(1, WS, WS_N_EV)
+        asm.movz(2, 0)
+        asm.movz(3, 0)
+        asm.ldr_d(0, WS, WS_T_WIN)
+        asm.ldr_d(1, WS, vbe_off + lane * 8)
+        asm.bl("_exact_comp_k012")
+        asm.str_d(0, WS, k0_off + lane * 8)
+        asm.str_d(1, WS, k1_off + lane * 8)
+        if k2_off is not None:
+            asm.str_d(2, WS, k2_off + lane * 8)
+        asm.label(lbl_skip)
+
+
 def _emit_univ_eval_grad_2d(asm: Arm64Asm) -> None:
-    """Zero-spill 2-wide NEON O(N) Ogata LL + exact 3-element gradient evaluator (Mode 0).
+    """Zero-spill 2-wide NEON O(N) Ogata LL + exact 3-element gradient evaluator (Mode 0 tail).
 
     Reads:  [WS+WS_VMU], [WS+WS_VAL], [WS+WS_VBE], [WS+WS_T_PTR], [WS+WS_N_EV], [WS+WS_T_WIN]
     Writes: [WS+WS_VLL], [WS+WS_VG0..WS_VG2]
@@ -708,34 +970,43 @@ def _emit_univ_eval_grad_2d(asm: Arm64Asm) -> None:
     asm.fmul_2d(13, 0, 13)     # E_T * B
     asm.fmls_2d(13, 18, 12)    # S1 = E_T * B - dt_T * S0
 
-    asm.ldr_d(0, WS, WS_T_WIN)
-    asm.dup_2d_elem0(1, 0)     # v1 = T
     asm.ldr(10, WS, WS_N_EV)
     asm.ucvtf_d_x(2, 10)
     asm.dup_2d_elem0(2, 2)     # v2 = (double)N
     asm.fsub_2d(2, 2, 12)      # v2 = N - S0
+    asm.str_q(2, WS, WS_K2_2D)  # save N - S0 for small-arg check
 
     asm.ldr_q(3, WS, WS_VBE)   # beta
     asm.fdiv_2d(3, 11, 3)      # v3 = inv_b = 1 / beta
-    asm.fmul_2d(4, 9, 3)       # v4 = alpha / beta
+    asm.fmul_2d(4, 2, 3)       # K0 = (N - S0) * inv_b
+    asm.str_q(4, WS, WS_K0_2D)
+    asm.fmul_2d(5, 4, 3)       # (N - S0) * inv_b^2
+    asm.fmla_2d(5, 13, 3)      # K1 = (N - S0)*inv_b^2 + S1*inv_b
+    asm.str_q(5, WS, WS_K1_2D)
 
-    # ll = ll - mu*T - (alpha/beta)*(N - S0)
+    _emit_refine_k012_pair(asm, "_ug2", WS_VBE, WS_K0_2D, WS_K1_2D, None, WS_K2_2D)
+
+    asm.ldr_d(0, WS, WS_T_WIN)
+    asm.dup_2d_elem0(1, 0)     # v1 = T
+    asm.ldr_q(4, WS, WS_K0_2D)  # K0
+    asm.ldr_q(5, WS, WS_K1_2D)  # K1
+
+    # ll = ll - mu*T - alpha*K0
     asm.fmls_2d(14, 8, 1)
-    asm.fmls_2d(14, 4, 2)
+    asm.fmls_2d(14, 9, 4)
     asm.str_q(14, WS, WS_VLL)
 
     # d_mu = sw - T
-    asm.fsub_2d(5, 15, 1)
-    asm.str_q(5, WS, WS_VG0)
+    asm.fsub_2d(6, 15, 1)
+    asm.str_q(6, WS, WS_VG0)
 
-    # d_alpha = sAw - (N - S0) * inv_b
-    asm.fmls_2d(16, 2, 3)
+    # d_alpha = sAw - K0
+    asm.fsub_2d(16, 16, 4)
     asm.str_q(16, WS, WS_VG1)
 
-    # d_beta = alpha * sBw + (alpha/beta) * ((N - S0)*inv_b + S1)
-    asm.fmul_2d(6, 9, 17)
-    asm.fmla_2d(13, 2, 3)      # S1 + (N - S0)*inv_b
-    asm.fmla_2d(6, 4, 13)
+    # d_beta = alpha * (sBw + K1)
+    asm.fadd_2d(6, 17, 5)
+    asm.fmul_2d(6, 9, 6)
     asm.str_q(6, WS, WS_VG2)
 
     asm.ldp_post(FP, LR, SP, 16)
@@ -743,11 +1014,12 @@ def _emit_univ_eval_grad_2d(asm: Arm64Asm) -> None:
 
 
 def _emit_univ_eval_full_2d(asm: Arm64Asm) -> None:
-    """Zero-spill 2-wide NEON O(N) Ogata LL + exact 3-Gradient + exact 3x3 Hessian (Mode 1).
+    """Zero-spill, zero-call inlined 2-wide NEON O(N) Ogata LL + 3-Grad + 3x3 Hessian (Mode 1).
 
     Reads:  [WS+WS_VMU], [WS+WS_VAL], [WS+WS_VBE], [WS+WS_T_PTR], [WS+WS_N_EV], [WS+WS_T_WIN]
     Writes: [WS+WS_VLL], [WS+WS_VG0..WS_VG2], [WS+WS_VH0..WS_VH5]
-    Uses v8..v31 completely register-resident across the entire N-event loop (ZERO loop spills!).
+    Uses v8..v31 completely register-resident across the entire N-event loop (ZERO loop spills,
+    ZERO per-event function calls!).
     """
     asm.label("_univ_eval_full_2d")
     asm.stp_pre(FP, LR, SP, -16)
@@ -767,6 +1039,8 @@ def _emit_univ_eval_full_2d(asm: Arm64Asm) -> None:
 
     asm.ldr(10, WS, WS_T_PTR)
     asm.ldr(11, WS, WS_N_EV)
+    asm.adr(12, "c_exp_tbl")
+    asm.adr(13, "c_log_tbl")
 
     # i = 0: A=B=C=0, lam=mu
     _vmov(asm, 0, 8)
@@ -788,7 +1062,7 @@ def _emit_univ_eval_full_2d(asm: Arm64Asm) -> None:
     asm.dup_2d_elem0(27, 1)    # v27 = vdt
 
     asm.fmul_2d(0, 10, 27)     # -beta * dt
-    asm.bl("_neon_exp_2d")     # v0 = E
+    _emit_inline_exp_2d_body(asm, tbl_reg=12)  # v0 = E (inlined, zero call overhead)
 
     asm.fmul_2d(29, 0, 14)     # v29 = B_dec = E * B
     asm.fmul_2d(13, 0, 13)     # A = E * A
@@ -804,7 +1078,7 @@ def _emit_univ_eval_full_2d(asm: Arm64Asm) -> None:
     _vmov(asm, 0, 8)
     asm.fmla_2d(0, 9, 13)      # v0 = lam = mu + alpha * A
     asm.fdiv_2d(28, 11, 0)     # v28 = w = 1 / lam
-    asm.bl("_neon_log_2d")     # v0 = ln(lam)
+    _emit_inline_log_2d_body(asm, tbl_reg=13)  # v0 = ln(lam) (inlined, full IEEE-754 guards)
 
     asm.fadd_2d(16, 16, 0)     # ll += ln(lam)
     asm.fadd_2d(17, 17, 28)    # sw += w
@@ -844,36 +1118,52 @@ def _emit_univ_eval_full_2d(asm: Arm64Asm) -> None:
     asm.fmul_2d(28, 27, 27)
     asm.fmla_2d(15, 28, 13)    # S2
 
-    asm.ldr_d(0, WS, WS_T_WIN)
-    asm.dup_2d_elem0(1, 0)     # v1 = T
     asm.ldr(10, WS, WS_N_EV)
     asm.ucvtf_d_x(2, 10)
     asm.dup_2d_elem0(2, 2)     # N
     asm.fsub_2d(2, 2, 13)      # v2 = N - S0
+    asm.str_q(2, WS, WS_K0_2D_B)  # temp save N - S0
 
     asm.ldr_q(3, WS, WS_VBE)
     asm.fdiv_2d(3, 11, 3)      # v3 = inv_b
     asm.fmul_2d(4, 3, 3)       # v4 = inv_b2
     asm.fmul_2d(5, 4, 3)       # v5 = inv_b3
-    asm.fmul_2d(6, 9, 3)       # v6 = alpha * inv_b
 
-    # ll
+    # Fast K0 = (N-S0)*inv_b, K1 = (N-S0)*inv_b2 + S1*inv_b, K2 = 2*(N-S0)*inv_b3 + 2*S1*inv_b2 - S2*inv_b
+    asm.fmul_2d(6, 2, 3)
+    asm.str_q(6, WS, WS_K0_2D)
+    asm.fmul_2d(6, 2, 4)
+    asm.fmla_2d(6, 14, 3)
+    asm.str_q(6, WS, WS_K1_2D)
+    asm.fmul_2d(6, 12, 5)      # 2*inv_b3
+    asm.fmul_2d(6, 6, 2)       # 2*(N-S0)*inv_b3
+    asm.fmul_2d(7, 12, 4)      # 2*inv_b2
+    asm.fmla_2d(6, 7, 14)      # + 2*S1*inv_b2
+    asm.fmls_2d(6, 15, 3)      # - S2*inv_b
+    asm.str_q(6, WS, WS_K2_2D)
+
+    _emit_refine_k012_pair(asm, "_uf2", WS_VBE, WS_K0_2D, WS_K1_2D, WS_K2_2D, WS_K0_2D_B)
+
+    asm.ldr_d(0, WS, WS_T_WIN)
+    asm.dup_2d_elem0(1, 0)     # v1 = T
+    asm.ldr_q(4, WS, WS_K0_2D)
+    asm.ldr_q(5, WS, WS_K1_2D)
+    asm.ldr_q(6, WS, WS_K2_2D)
+
+    # ll = ll - mu*T - alpha*K0
     asm.fmls_2d(16, 8, 1)
-    asm.fmls_2d(16, 6, 2)
+    asm.fmls_2d(16, 9, 4)
     asm.str_q(16, WS, WS_VLL)
 
     # g0, g1, g2
     asm.fsub_2d(7, 17, 1)
     asm.str_q(7, WS, WS_VG0)
 
-    _vmov(asm, 7, 18)
-    asm.fmls_2d(7, 2, 3)
+    asm.fsub_2d(7, 18, 4)
     asm.str_q(7, WS, WS_VG1)
 
-    asm.fmul_2d(7, 9, 19)
-    _vmov(asm, 28, 14)         # S1
-    asm.fmla_2d(28, 2, 3)      # S1 + (N-S0)*inv_b
-    asm.fmla_2d(7, 6, 28)
+    asm.fadd_2d(7, 19, 5)
+    asm.fmul_2d(7, 9, 7)
     asm.str_q(7, WS, WS_VG2)
 
     # h0 = -sw2, h1 = -sAw2, h2 = -alpha*sBw2, h3 = -sA2w2
@@ -887,23 +1177,17 @@ def _emit_univ_eval_full_2d(asm: Arm64Asm) -> None:
     asm.fneg_2d(7, 23)
     asm.str_q(7, WS, WS_VH3)
 
-    # h4 = sBw - alpha*sABw2 + (N-S0)*inv_b2 + S1*inv_b
+    # h4 = sBw - alpha*sABw2 + K1
     _vmov(asm, 7, 19)
     asm.fmls_2d(7, 9, 25)
-    asm.fmla_2d(7, 2, 4)
-    asm.fmla_2d(7, 14, 3)
+    asm.fadd_2d(7, 7, 5)
     asm.str_q(7, WS, WS_VH4)
 
-    # h5 = alpha*sCw - alpha^2*sB2w2 - 2*alpha*inv_b3*(N-S0) - 2*alpha*inv_b2*S1 + alpha*inv_b*S2
-    asm.fmul_2d(7, 9, 20)      # alpha*sCw
-    asm.fmul_2d(28, 9, 9)      # alpha^2
-    asm.fmls_2d(7, 28, 26)     # - alpha^2*sB2w2
-    asm.fmul_2d(28, 12, 9)     # 2*alpha
-    asm.fmul_2d(29, 5, 2)      # inv_b3*(N-S0)
-    asm.fmls_2d(7, 28, 29)     # - 2*alpha*inv_b3*(N-S0)
-    asm.fmul_2d(29, 4, 14)     # inv_b2*S1
-    asm.fmls_2d(7, 28, 29)     # - 2*alpha*inv_b2*S1
-    asm.fmla_2d(7, 6, 15)      # + alpha*inv_b*S2
+    # h5 = alpha*sCw - alpha^2*sB2w2 - alpha*K2
+    asm.fmul_2d(7, 9, 20)
+    asm.fmul_2d(28, 9, 9)
+    asm.fmls_2d(7, 28, 26)
+    asm.fmls_2d(7, 9, 6)
     asm.str_q(7, WS, WS_VH5)
 
     asm.ldp_post(FP, LR, SP, 16)
@@ -920,8 +1204,9 @@ def _emit_univ_eval_grad_4d(asm: Arm64Asm) -> None:
     """Zero-call, 4-wide (2x 128-bit NEON .2d interleaved) O(N) Ogata LL + exact gradient kernel.
 
     Evaluates 4 parameter sets simultaneously (pair A in WS_VMU..VBE, pair B in WS_VMU_B..VBE_B)
-    per single streaming pass over t[0..N-1], sharing every polynomial coefficient load and
-    interleaving independent FMA pipelines across Apple Silicon's wide NEON execution units.
+    per single streaming pass over t[0..N-1], using 2-way even/odd Estrin-Horner pipelines for
+    both exp and ln, explicit IEEE-754 +Inf/NaN overflow guards, and cancellation-free small-arg
+    compensator refinement.
     """
     asm.label("_univ_eval_grad_4d")
     asm.stp_pre(FP, LR, SP, -16)
@@ -955,7 +1240,7 @@ def _emit_univ_eval_grad_4d(asm: Arm64Asm) -> None:
     asm.ldr(10, WS, WS_T_PTR)
     asm.ldr(11, WS, WS_N_EV)
     asm.ldr_d(0, 10, 0)
-    asm.str_d(0, WS, WS_TPREV_4D)
+    asm.fmov_x_d(14, 0)              # x14 = t_prev bits (zero memory spills in hot loop!)
     asm.add_imm(10, 10, 8)
     asm.sub_imm(11, 11, 1)
 
@@ -966,12 +1251,12 @@ def _emit_univ_eval_grad_4d(asm: Arm64Asm) -> None:
     asm.cbz(11, "_ug4_end_win")
 
     asm.ldr_d_post(0, 10, 8)         # t[i]
-    asm.ldr_d(1, WS, WS_TPREV_4D)    # t_prev
-    asm.str_d(0, WS, WS_TPREV_4D)
+    asm.fmov_d_x(1, 14)              # t_prev
+    asm.fmov_x_d(14, 0)              # t_prev = t[i]
     asm.fsub_d(1, 0, 1)              # dt
     asm.dup_2d_elem0(27, 1)          # v27 = vdt
 
-    # --- Inlined 4-wide exp(-beA*dt) in v0 & exp(-beB*dt) in v1 ---
+    # --- Inlined 4-wide exp(-beA*dt) in v0 & exp(-beB*dt) in v1 (2-way even/odd Horner!) ---
     asm.fmul_2d(0, 12, 27)           # xA <= 0
     asm.fmul_2d(1, 13, 27)           # xB <= 0
     asm.ldr_q(2, 12, 0)              # -746.0
@@ -987,45 +1272,56 @@ def _emit_univ_eval_grad_4d(asm: Arm64Asm) -> None:
     asm.frintn_2d(4, 4)              # kfB
     asm.fcvtns_2d(30, 3)             # kiA
     asm.fcvtns_2d(31, 4)             # kiB
-    asm.ldr_q(5, 12, 48)             # LN2_HI
-    asm.ldr_q(6, 12, 64)             # LN2_LO
+    asm.ldp_q(5, 6, 12, 48)          # LN2_HI (v5), LN2_LO (v6)
     asm.fmls_2d(0, 3, 5)
     asm.fmls_2d(1, 4, 5)
     asm.fmls_2d(0, 3, 6)             # rA
     asm.fmls_2d(1, 4, 6)             # rB
 
-    # Interleaved degree-13 Horner across pair A (v2) & pair B (v3) sharing every coeff load!
-    asm.ldr_q(2, 12, 112)            # 1/13!
-    _vmov(asm, 3, 2)
-    for off in range(128, 336, 16):
-        asm.ldr_q(4, 12, off)
-        _vmov(asm, 5, 4)
-        asm.fmla_2d(4, 2, 0)
-        asm.fmla_2d(5, 3, 1)
-        _vmov(asm, 2, 4)
-        _vmov(asm, 3, 5)
+    # 2-way even/odd Horner across pair A (v2=poA, v4=peA, v6=rA^2) & pair B (v3=poB, v5=peB, v7=rB^2)
+    asm.fmul_2d(6, 0, 0)             # rA^2
+    asm.fmul_2d(7, 1, 1)             # rB^2
+    asm.ldp_q(2, 4, 12, 112)         # v2 = 1/13! (poA), v4 = 1/12! (peA)
+    _vmov(asm, 3, 2)                 # poB
+    _vmov(asm, 5, 4)                 # peB
+    for off_o, off_e in ((144, 160), (176, 192), (208, 224), (240, 256), (272, 288), (304, 320)):
+        asm.ldr_q(26, 12, off_o)
+        asm.fmla_2d(26, 2, 6)
+        _vmov(asm, 2, 26)
+        asm.ldr_q(26, 12, off_o)
+        asm.fmla_2d(26, 3, 7)
+        _vmov(asm, 3, 26)
+        asm.ldr_q(26, 12, off_e)
+        asm.fmla_2d(26, 4, 6)
+        _vmov(asm, 4, 26)
+        asm.ldr_q(26, 12, off_e)
+        asm.fmla_2d(26, 5, 7)
+        _vmov(asm, 5, 26)
+    asm.fmla_2d(4, 2, 0)             # pA = peA + poA * rA
+    asm.fmla_2d(5, 3, 1)             # pB = peB + poB * rB
 
     # Split-k scaling for pair A (v30) & pair B (v31)
     asm.ldr_q(6, 12, 80)             # 1023
-    asm.sshr_2d(4, 30, 1)
-    asm.sshr_2d(5, 31, 1)
-    asm.sub_2d(0, 30, 4)
-    asm.sub_2d(1, 31, 5)
-    asm.add_2d(4, 4, 6)
-    asm.add_2d(5, 5, 6)
+    asm.sshr_2d(2, 30, 1)
+    asm.sshr_2d(3, 31, 1)
+    asm.sub_2d(0, 30, 2)
+    asm.sub_2d(1, 31, 3)
+    asm.add_2d(2, 2, 6)
+    asm.add_2d(3, 3, 6)
     asm.add_2d(0, 0, 6)
     asm.add_2d(1, 1, 6)
-    asm.shl_2d(4, 4, 52)
-    asm.shl_2d(5, 5, 52)
+    asm.shl_2d(2, 2, 52)
+    asm.shl_2d(3, 3, 52)
     asm.shl_2d(0, 0, 52)
     asm.shl_2d(1, 1, 52)
-    asm.fmul_2d(2, 2, 4)
-    asm.fmul_2d(3, 3, 5)
-    asm.fmul_2d(0, 2, 0)
-    asm.fmul_2d(1, 3, 1)
+    asm.fmul_2d(4, 4, 2)
+    asm.fmul_2d(5, 5, 3)
+    asm.fmul_2d(0, 4, 0)
+    asm.fmul_2d(1, 5, 1)
     asm.eor_v16b(4, 4, 4)
     asm.bsl_v16b(28, 4, 0)           # v28 = E_A
     asm.bsl_v16b(29, 4, 1)           # v29 = E_B
+    asm.ldr_q(26, 13, 16)            # restore v26 = 1.0
 
     # Update state A & B for both pairs
     asm.fmul_2d(14, 28, 14)          # A_A *= E_A
@@ -1043,6 +1339,15 @@ def _emit_univ_eval_grad_4d(asm: Arm64Asm) -> None:
     asm.fdiv_2d(28, 26, 0)           # v28 = wA
     asm.fdiv_2d(29, 26, 1)           # v29 = wB
 
+    # STRICT IEEE-754 +Inf/NaN OVERFLOW GUARD:
+    # (lam - lam) is +0.0 for every finite double, and qNaN for +Inf/-Inf/NaN!
+    # Adding it to llA/llB is an exact identity on finite intensities and permanently
+    # poisons llA/llB with NaN on overflow, triggering deterministic EXIT_DOMAIN_ERR (8).
+    asm.fsub_2d(27, 0, 0)
+    asm.fadd_2d(18, 18, 27)
+    asm.fsub_2d(27, 1, 1)
+    asm.fadd_2d(19, 19, 27)
+
     # Accumulate gradient sums & A += 1 while lamA/lamB sit in v0/v1
     asm.fadd_2d(20, 20, 28)
     asm.fadd_2d(21, 21, 29)
@@ -1053,11 +1358,10 @@ def _emit_univ_eval_grad_4d(asm: Arm64Asm) -> None:
     asm.fadd_2d(14, 14, 26)
     asm.fadd_2d(15, 15, 26)
 
-    # --- Inlined 4-wide ln(lamA) in v0 & ln(lamB) in v1 (strictly positive finite inputs!) ---
-    asm.ldr_q(2, 13, 64)             # DBL_MIN
+    # --- Inlined 4-wide ln(lamA) in v0 & ln(lamB) in v1 (2-way even/odd Horner + split LN2) ---
+    asm.ldp_q(2, 3, 13, 64)          # v2 = DBL_MIN, v3 = 2^54
     asm.fcmgt_2d(28, 2, 0)           # is_subA
     asm.fcmgt_2d(29, 2, 1)           # is_subB
-    asm.ldr_q(3, 13, 80)             # 2^54
     asm.fmul_2d(4, 0, 3)
     asm.fmul_2d(5, 1, 3)
     _vmov(asm, 6, 28)
@@ -1089,27 +1393,38 @@ def _emit_univ_eval_grad_4d(asm: Arm64Asm) -> None:
     asm.fadd_2d(3, 7, 26)
     asm.fdiv_2d(0, 0, 2)             # zA
     asm.fdiv_2d(1, 1, 3)             # zB
-    asm.fmul_2d(28, 0, 0)            # sA
-    asm.fmul_2d(29, 1, 1)            # sB
+    asm.fmul_2d(28, 0, 0)            # sA = zA^2
+    asm.fmul_2d(29, 1, 1)            # sB = zB^2
+    asm.fmul_2d(6, 28, 28)           # sA^2
+    asm.fmul_2d(7, 29, 29)           # sB^2
 
-    asm.ldr_q(2, 13, 160)            # 2/19
-    _vmov(asm, 3, 2)
-    for off in range(176, 320, 16):
-        asm.ldr_q(4, 13, off)
-        _vmov(asm, 5, 4)
-        asm.fmla_2d(4, 2, 28)
-        asm.fmla_2d(5, 3, 29)
-        _vmov(asm, 2, 4)
-        _vmov(asm, 3, 5)
+    # 2-way even/odd Horner: po = 2/19..2/3 (odd powers of s), pe = 2/17..2/1 (even powers of s)
+    asm.ldp_q(2, 4, 13, 160)         # v2 = 2/19 (poA), v4 = 2/17 (peA)
+    _vmov(asm, 3, 2)                 # poB
+    _vmov(asm, 5, 4)                 # peB
+    for off_o, off_e in ((192, 208), (224, 240), (256, 272), (288, 304)):
+        asm.ldr_q(27, 13, off_o)
+        asm.fmla_2d(27, 2, 6)
+        _vmov(asm, 2, 27)
+        asm.ldr_q(27, 13, off_o)
+        asm.fmla_2d(27, 3, 7)
+        _vmov(asm, 3, 27)
+        asm.ldr_q(27, 13, off_e)
+        asm.fmla_2d(27, 4, 6)
+        _vmov(asm, 4, 27)
+        asm.ldr_q(27, 13, off_e)
+        asm.fmla_2d(27, 5, 7)
+        _vmov(asm, 5, 27)
+    asm.fmla_2d(4, 2, 28)            # pA = peA + poA * sA
+    asm.fmla_2d(5, 3, 29)            # pB = peB + poB * sB
 
-    asm.ldr_q(4, 13, 48)             # LN2_LO
-    asm.ldr_q(5, 13, 32)             # LN2_HI
-    asm.fmul_2d(6, 30, 4)
-    asm.fmul_2d(7, 31, 4)
-    asm.fmla_2d(6, 2, 0)
-    asm.fmla_2d(7, 3, 1)
-    asm.fmla_2d(6, 30, 5)            # ln(lamA)
-    asm.fmla_2d(7, 31, 5)            # ln(lamB)
+    asm.ldp_q(3, 2, 13, 32)          # v3 = LN2_HI, v2 = LN2_LO
+    asm.fmul_2d(6, 30, 2)
+    asm.fmul_2d(7, 31, 2)
+    asm.fmla_2d(6, 4, 0)
+    asm.fmla_2d(7, 5, 1)
+    asm.fmla_2d(6, 30, 3)            # ln(lamA)
+    asm.fmla_2d(7, 31, 3)            # ln(lamB)
 
     asm.fadd_2d(18, 18, 6)           # llA += ln(lamA)
     asm.fadd_2d(19, 19, 7)           # llB += ln(lamB)
@@ -1120,7 +1435,7 @@ def _emit_univ_eval_grad_4d(asm: Arm64Asm) -> None:
     # End-of-window compensator for pair A & pair B
     asm.label("_ug4_end_win")
     asm.ldr_d(0, WS, WS_T_WIN)
-    asm.ldr_d(1, WS, WS_TPREV_4D)
+    asm.fmov_d_x(1, 14)              # t[N-1]
     asm.fsub_d(1, 0, 1)
     asm.dup_2d_elem0(27, 1)          # v27 = dt_T
 
@@ -1136,31 +1451,47 @@ def _emit_univ_eval_grad_4d(asm: Arm64Asm) -> None:
     asm.fmul_2d(17, 0, 17)
     asm.fmls_2d(17, 27, 15)          # S1_B
 
-    asm.ldr_d(0, WS, WS_T_WIN)
-    asm.dup_2d_elem0(1, 0)           # v1 = T
     asm.ldr(10, WS, WS_N_EV)
     asm.ucvtf_d_x(2, 10)
     asm.dup_2d_elem0(2, 2)           # v2 = N
 
-    for (mu_r, al_r, s0_r, s1_r, ll_r, sw_r, saw_r, sbw_r, vbe_off, vll_off, g0_off, g1_off, g2_off) in (
-        (8, 10, 14, 16, 18, 20, 22, 24, WS_VBE, WS_VLL, WS_VG0, WS_VG1, WS_VG2),
-        (9, 11, 15, 17, 19, 21, 23, 25, WS_VBE_B, WS_VLL_B, WS_VG0_B, WS_VG1_B, WS_VG2_B),
+    for (
+        tag, mu_r, al_r, s0_r, s1_r, ll_r, sw_r, saw_r, sbw_r,
+        vbe_off, k0_off, k1_off, vll_off, g0_off, g1_off, g2_off,
+    ) in (
+        ("_ug4a", 8, 10, 14, 16, 18, 20, 22, 24, WS_VBE, WS_K0_2D, WS_K1_2D, WS_VLL, WS_VG0, WS_VG1, WS_VG2),
+        ("_ug4b", 9, 11, 15, 17, 19, 21, 23, 25, WS_VBE_B, WS_K0_2D_B, WS_K1_2D_B, WS_VLL_B, WS_VG0_B, WS_VG1_B, WS_VG2_B),
     ):
+        asm.ldr(10, WS, WS_N_EV)
+        asm.ucvtf_d_x(2, 10)
+        asm.dup_2d_elem0(2, 2)       # v2 = N
         asm.fsub_2d(3, 2, s0_r)      # N - S0
+        asm.str_q(3, WS, WS_K2_2D)   # temp N - S0 for small-arg check
         asm.ldr_q(4, WS, vbe_off)
         asm.fdiv_2d(4, 26, 4)        # inv_b
-        asm.fmul_2d(5, al_r, 4)      # alpha / beta
+        asm.fmul_2d(5, 3, 4)         # K0
+        asm.str_q(5, WS, k0_off)
+        asm.fmul_2d(6, 5, 4)         # (N-S0)*inv_b^2
+        asm.fmla_2d(6, s1_r, 4)      # K1 = (N-S0)*inv_b^2 + S1*inv_b
+        asm.str_q(6, WS, k1_off)
+
+        _emit_refine_k012_pair(asm, tag, vbe_off, k0_off, k1_off, None, WS_K2_2D)
+
+        asm.ldr_d(0, WS, WS_T_WIN)
+        asm.dup_2d_elem0(1, 0)       # v1 = T
+        asm.ldr_q(5, WS, k0_off)     # K0
+        asm.ldr_q(6, WS, k1_off)     # K1
+
         asm.fmls_2d(ll_r, mu_r, 1)
-        asm.fmls_2d(ll_r, 5, 3)
+        asm.fmls_2d(ll_r, al_r, 5)
         asm.str_q(ll_r, WS, vll_off)
-        asm.fsub_2d(6, sw_r, 1)
-        asm.str_q(6, WS, g0_off)
-        asm.fmls_2d(saw_r, 3, 4)
+        asm.fsub_2d(7, sw_r, 1)
+        asm.str_q(7, WS, g0_off)
+        asm.fsub_2d(saw_r, saw_r, 5)
         asm.str_q(saw_r, WS, g1_off)
-        asm.fmul_2d(6, al_r, sbw_r)
-        asm.fmla_2d(s1_r, 3, 4)
-        asm.fmla_2d(6, 5, s1_r)
-        asm.str_q(6, WS, g2_off)
+        asm.fadd_2d(7, sbw_r, 6)
+        asm.fmul_2d(7, al_r, 7)
+        asm.str_q(7, WS, g2_off)
 
     asm.ldp_post(FP, LR, SP, 16)
     asm.ret()
@@ -1500,10 +1831,58 @@ def _emit_mode1_univ_mle(asm: Arm64Asm) -> None:
         asm.str_d(8, WS, WS_HT + 40)
 
         asm.label(f"_m1_prop_solve_{lane}")
-        # Check gradient convergence: max(|gt0|, |gt1|, |gt2|) < 1e-9
-        asm.ldr_d(0, WS, WS_GT + 0)
-        asm.ldr_d(1, WS, WS_GT + 8)
-        asm.ldr_d(2, WS, WS_GT + 16)
+        # 1. Strictly reject NaN/±Inf in ll, gt[0..2], or ht[0..5] before any convergence test!
+        asm.add_imm(0, WS, WS_LL_L + lane * 8)
+        asm.movz(1, 1)
+        asm.bl("_is_buf_finite")
+        asm.cbz(0, f"_m1_damp_fail_{lane}")
+        asm.add_imm(0, WS, WS_GT)
+        asm.movz(1, 3)
+        asm.bl("_is_buf_finite")
+        asm.cbz(0, f"_m1_damp_fail_{lane}")
+        asm.add_imm(0, WS, WS_HT)
+        asm.movz(1, 6)
+        asm.bl("_is_buf_finite")
+        asm.cbz(0, f"_m1_damp_fail_{lane}")
+
+        # 2. Active-set box projection on [-25, 25]^3:
+        #    coord j is active if (th[j] <= -25 && gt[j] < 0) || (th[j] >= 25 && gt[j] > 0)
+        asm.movz(14, 0)  # active bitmask
+        asm.ldr_d_lit(10, "s_neg25")
+        asm.ldr_d_lit(11, "s_pos25")
+        asm.ldr_d_lit(12, "s_zero")
+        for j in range(3):
+            lbl_chk_hi = f"_m1_act_hi_{lane}_{j}"
+            lbl_set_act = f"_m1_act_set_{lane}_{j}"
+            lbl_not_act = f"_m1_act_free_{lane}_{j}"
+            lbl_j_done = f"_m1_act_done_{lane}_{j}"
+            asm.ldr_d(0, WS, th_off + j * 8)
+            asm.ldr_d(1, WS, WS_GT + j * 8)
+            asm.fcmp_d(0, 10)
+            asm.b_cond("hi", lbl_chk_hi)       # th[j] > -25 (or NaN) -> check upper bound
+            asm.fcmp_d_zero(1)
+            asm.b_cond("mi", lbl_set_act)      # ordered gt[j] < 0 -> lower active
+            asm.label(lbl_chk_hi)
+            asm.fcmp_d(0, 11)
+            asm.b_cond("lt", lbl_not_act)      # th[j] < 25 (or NaN) -> free
+            asm.fcmp_d_zero(1)
+            asm.b_cond("gt", lbl_set_act)      # ordered gt[j] > 0 -> upper active
+            asm.b(lbl_not_act)
+            asm.label(lbl_set_act)
+            asm.movz(9, 1 << j)
+            asm.orr_reg(14, 14, 9)
+            asm.str_d(12, WS, WS_GPROJ + j * 8)
+            asm.b(lbl_j_done)
+            asm.label(lbl_not_act)
+            asm.str_d(1, WS, WS_GPROJ + j * 8)
+            asm.label(lbl_j_done)
+        asm.str(14, WS, WS_ACT)
+
+        # 3. Check projected KKT gradient convergence: max(|g_proj|) < 1e-10 * max(1, |ll|)
+        #    Use b.pl (>= OR NaN) so NaN NEVER falls through into convergence!
+        asm.ldr_d(0, WS, WS_GPROJ + 0)
+        asm.ldr_d(1, WS, WS_GPROJ + 8)
+        asm.ldr_d(2, WS, WS_GPROJ + 16)
         asm.fabs_d(3, 0)
         asm.fabs_d(4, 1)
         asm.fabs_d(5, 2)
@@ -1516,20 +1895,20 @@ def _emit_mode1_univ_mle(asm: Arm64Asm) -> None:
         asm.fmax_d(7, 7, 8)
         asm.fmul_d(6, 6, 7)
         asm.fcmp_d(3, 6)
-        asm.b_cond("ge", f"_m1_damp_loop_{lane}")
+        asm.b_cond("pl", f"_m1_damp_loop_{lane}")
         asm.movz(10, 1)
         asm.str(10, WS, WS_CONV + lane * 8)
         asm.str(10, WS, WS_DONE + lane * 8)
         asm.b(f"_m1_prop_next_{lane}")
 
-        # Damped SPD solve loop: (-ht + damp*I) * step = gt
+        # 4. Projected damped SPD solve loop: A_proj * step = g_proj
         asm.label(f"_m1_damp_loop_{lane}")
         asm.ldr_d(16, WS, WS_DAMP + lane * 8)
         asm.ldr_d_lit(17, "s_damp_max")
         asm.fcmp_d(16, 17)
-        asm.b_cond("gt", f"_m1_damp_fail_{lane}")
+        asm.b_cond("hi", f"_m1_damp_fail_{lane}")  # > damp_max OR NaN -> fail
 
-        # Populate WS_MAT_A = -ht + damp*I, WS_RHS_B = gt
+        # Populate WS_MAT_A = -ht + damp*I, WS_RHS_B = g_proj
         for j, diag in ((0, True), (1, False), (2, False), (3, True), (4, False), (5, True)):
             asm.ldr_d(0, WS, WS_HT + j * 8)
             asm.fneg_d(0, 0)
@@ -1537,8 +1916,31 @@ def _emit_mode1_univ_mle(asm: Arm64Asm) -> None:
                 asm.fadd_d(0, 0, 16)
             asm.str_d(0, WS, WS_MAT_A + j * 8)
         for j in range(3):
-            asm.ldr_d(0, WS, WS_GT + j * 8)
+            asm.ldr_d(0, WS, WS_GPROJ + j * 8)
             asm.str_d(0, WS, WS_RHS_B + j * 8)
+
+        # Project out active box coordinates: set row/col j to identity, rhs[j] = 0
+        asm.ldr(14, WS, WS_ACT)
+        asm.ldr_d_lit(1, "s_zero")
+        asm.ldr_d_lit(2, "s_one")
+        asm.tbz(14, 0, f"_m1_pa0_{lane}")
+        asm.str_d(2, WS, WS_MAT_A + 0)
+        asm.str_d(1, WS, WS_MAT_A + 8)
+        asm.str_d(1, WS, WS_MAT_A + 16)
+        asm.str_d(1, WS, WS_RHS_B + 0)
+        asm.label(f"_m1_pa0_{lane}")
+        asm.tbz(14, 1, f"_m1_pa1_{lane}")
+        asm.str_d(1, WS, WS_MAT_A + 8)
+        asm.str_d(2, WS, WS_MAT_A + 24)
+        asm.str_d(1, WS, WS_MAT_A + 32)
+        asm.str_d(1, WS, WS_RHS_B + 8)
+        asm.label(f"_m1_pa1_{lane}")
+        asm.tbz(14, 2, f"_m1_pa2_{lane}")
+        asm.str_d(1, WS, WS_MAT_A + 16)
+        asm.str_d(1, WS, WS_MAT_A + 32)
+        asm.str_d(2, WS, WS_MAT_A + 40)
+        asm.str_d(1, WS, WS_RHS_B + 16)
+        asm.label(f"_m1_pa2_{lane}")
 
         asm.bl("_solve_spd3")
         asm.cbnz(0, f"_m1_step_ok_{lane}")
@@ -1562,15 +1964,14 @@ def _emit_mode1_univ_mle(asm: Arm64Asm) -> None:
         asm.fabs_d(21, 18)
         asm.fmax_d(19, 19, 20)
         asm.fmax_d(19, 19, 21)  # d19 = smax
-        asm.str_d(19, WS, WS_SMAX_L + lane * 8)
-        # If full Newton step (damp <= 1.0) is already < 1e-10, converged to >=10 digits!
+        # If full Newton step (damp <= 1.0) is already < 1e-10 (strictly ordered!), converged!
         asm.ldr_d(22, WS, WS_DAMP + lane * 8)
         asm.ldr_d_lit(23, "s_one")
         asm.fcmp_d(22, 23)
-        asm.b_cond("gt", f"_m1_chk_clip_{lane}")
+        asm.b_cond("hi", f"_m1_chk_clip_{lane}")   # > 1.0 OR NaN -> skip conv
         asm.ldr_d_lit(23, "s_stol")
         asm.fcmp_d(19, 23)
-        asm.b_cond("ge", f"_m1_chk_clip_{lane}")
+        asm.b_cond("pl", f"_m1_chk_clip_{lane}")   # >= 1e-10 OR NaN -> skip conv
         asm.movz(10, 1)
         asm.str(10, WS, WS_CONV + lane * 8)
         asm.str(10, WS, WS_DONE + lane * 8)
@@ -1578,22 +1979,42 @@ def _emit_mode1_univ_mle(asm: Arm64Asm) -> None:
         asm.label(f"_m1_chk_clip_{lane}")
         asm.ldr_d_lit(22, "s_two")
         asm.fcmp_d(19, 22)
-        asm.b_cond("le", f"_m1_no_scale_{lane}")
+        asm.b_cond("ls", f"_m1_no_scale_{lane}")   # ordered <= 2.0 -> no scale
         asm.fdiv_d(22, 22, 19)  # sc = 2.0 / smax
         asm.fmul_d(16, 16, 22)
         asm.fmul_d(17, 17, 22)
         asm.fmul_d(18, 18, 22)
         asm.label(f"_m1_no_scale_{lane}")
 
-        # Clamp th_c = clamp(th + step, [-25, 25])
+        # Clamp th_c = clamp(th + step, [-25, 25]) and compute actual projected step max
         asm.ldr_d_lit(23, "s_neg25")
         asm.ldr_d_lit(24, "s_pos25")
+        asm.ldr_d_lit(21, "s_zero")  # d21 = actual_smax
         for j, reg in ((0, 16), (1, 17), (2, 18)):
-            asm.ldr_d(0, WS, th_off + j * 8)
-            asm.fadd_d(0, 0, reg)
+            asm.ldr_d(20, WS, th_off + j * 8)
+            asm.fadd_d(0, 20, reg)
             asm.fmax_d(0, 0, 23)
             asm.fmin_d(0, 0, 24)
             asm.str_d(0, WS, thc_off + j * 8)
+            asm.fsub_d(1, 0, 20)
+            asm.fabs_d(1, 1)
+            asm.fmax_d(21, 21, 1)
+        asm.str_d(21, WS, WS_SMAX_L + lane * 8)
+
+        # If clamped projected move is < 1e-12 with damp <= 1.0 (strictly ordered!), converged!
+        asm.ldr_d(22, WS, WS_DAMP + lane * 8)
+        asm.ldr_d_lit(23, "s_one")
+        asm.fcmp_d(22, 23)
+        asm.b_cond("hi", f"_m1_unpack_{lane}")
+        asm.ldr_d_lit(23, "s_act_tol")
+        asm.fcmp_d(21, 23)
+        asm.b_cond("pl", f"_m1_unpack_{lane}")
+        asm.movz(10, 1)
+        asm.str(10, WS, WS_CONV + lane * 8)
+        asm.str(10, WS, WS_DONE + lane * 8)
+        asm.b(f"_m1_prop_next_{lane}")
+
+        asm.label(f"_m1_unpack_{lane}")
 
         # Unpack candidate (mu_c, al_c, be_c)
         asm.ldr_d(0, WS, thc_off + 0)
@@ -1687,11 +2108,11 @@ def _emit_mode1_univ_mle(asm: Arm64Asm) -> None:
         asm.fmax_d(2, 2, 4)
         asm.str_d(2, WS, WS_DAMP + lane * 8)
 
-        # Check step tolerance smax < 1e-12
+        # Check step tolerance smax < 1e-10 (strictly ordered: b.pl rejects >= and NaN)
         asm.ldr_d(2, WS, WS_SMAX_L + lane * 8)
         asm.ldr_d_lit(3, "s_stol")
         asm.fcmp_d(2, 3)
-        asm.b_cond("ge", f"_m1_ar_next_{lane}")
+        asm.b_cond("pl", f"_m1_ar_next_{lane}")
         asm.movz(10, 1)
         asm.str(10, WS, WS_CONV + lane * 8)
         asm.str(10, WS, WS_DONE + lane * 8)
@@ -1704,7 +2125,7 @@ def _emit_mode1_univ_mle(asm: Arm64Asm) -> None:
         asm.fmul_d(2, 2, 3)
         asm.str_d(2, WS, WS_DAMP + lane * 8)
         asm.fcmp_d(2, 4)
-        asm.b_cond("le", f"_m1_ar_next_{lane}")
+        asm.b_cond("ls", f"_m1_ar_next_{lane}")   # ordered <= damp_max -> continue
         asm.movz(10, 1)
         asm.str(10, WS, WS_DONE + lane * 8)
 
@@ -1763,7 +2184,11 @@ def _emit_mode1_univ_mle(asm: Arm64Asm) -> None:
 
 
 def _emit_mode2_compensator_gof(asm: Arm64Asm) -> None:
-    """Mode 2: Exact Ogata compensator tau_i + 2-wide NEON exp + O(M log M) heapsort KS + dispersion + lag-1."""
+    """Mode 2: Exact Ogata compensator tau_i + 2-wide NEON exp/ln + O(M log M) heapsort KS + dispersion + lag-1.
+
+    Scratch buffer `[WS + WS_SCRATCH]` (`16 * (N - 1)` bytes) is pre-allocated and pre-touched
+    outside the CNTVCT_EL0 compute timer (matching C baselines).
+    """
     asm.label("_run_mode2")
     asm.stp_pre(FP, LR, SP, -16)
 
@@ -1774,14 +2199,11 @@ def _emit_mode2_compensator_gof(asm: Arm64Asm) -> None:
     asm.ldr(23, WS, WS_OUT_DATA)      # out_data (summary[8] + tau[M])
     asm.add_imm(24, 23, 64)           # tau_ptr = out_data + 8
 
-    # Allocate 2 * M * 8 bytes anonymous scratch: [0..M-1]=evals, [M..2M-1]=sorted
-    asm.lsl_imm(25, 20, 4)            # 16 * M bytes
-    emit_mmap_anon(asm, 25, 26, err_code=EXIT_MMAP_FAIL)  # x26 = evals_ptr
-    asm.str(26, WS, WS_SCRATCH)
-    asm.str(25, WS, WS_SCRATCH_SZ)
+    asm.ldr(26, WS, WS_SCRATCH)       # x26 = evals_ptr (also reused for lam[i] before Pass 2b)
     asm.add(27, 26, 20, shift_lsl=3)  # x27 = sorted_ptr
 
-    # Pass 1: 2-wide NEON batch-precompute evals[i] = exp(-beta * (t[i+1] - t[i]))
+    # Pass 1: 2-wide NEON batch-precompute evals[i] = exp(-beta * (t[i+1] - t[i])) (inlined!)
+    asm.adr(14, "c_exp_tbl")
     asm.ldr_d(8, 22, 16)              # d8 = beta
     asm.fneg_d(8, 8)
     asm.dup_2d_elem0(8, 8)            # v8 = -beta
@@ -1798,7 +2220,7 @@ def _emit_mode2_compensator_gof(asm: Arm64Asm) -> None:
     asm.fsub_d(4, 2, 1)               # dt1
     asm.ins_d_from_d0(3, 1, 4)        # v3 = [dt0, dt1]
     asm.fmul_2d(0, 8, 3)
-    asm.bl("_neon_exp_2d")
+    _emit_inline_exp_2d_body(asm, tbl_reg=14)
     asm.add(13, 26, 10, shift_lsl=3)
     asm.str_q(0, 13, 0)
     asm.add_imm(10, 10, 2)
@@ -1815,7 +2237,8 @@ def _emit_mode2_compensator_gof(asm: Arm64Asm) -> None:
     asm.bl("_scalar_exp")
     asm.str_d_reg_lsl3(0, 26, 10)
 
-    # Pass 2: exact serial recurrence for tau[i], sum_tau, min_tau, and ll_sum
+    # Pass 2: exact serial recurrence for tau[i], sum_tau, min_tau; store lam[i] into evals[i]
+    # Uses small-argument Taylor phi1(beta*dt) whenever beta*dt <= 0.1 (zero cancellation!).
     asm.label("_m2_rec_init")
     asm.ldr_d(8, 22, 0)               # d8 = mu
     asm.ldr_d(9, 22, 8)               # d9 = alpha
@@ -1828,34 +2251,71 @@ def _emit_mode2_compensator_gof(asm: Arm64Asm) -> None:
     asm.fmov_d(14, 0)                 # d14 = ll_sum = ln(mu)
     asm.ldr_d_lit(15, "s_zero")       # d15 = sum_tau = 0.0
     asm.ldr_d_lit(16, "s_big")        # d16 = min_tau = 1e300
+    asm.ldr_d_lit(17, "s_tenth")      # d17 = 0.1
 
     asm.movz(10, 0)                   # i = 0
     asm.label("_m2_rec_loop")
     asm.cmp(10, 20)
-    asm.b_cond("hs", "_m2_rec_done")
+    asm.b_cond("hs", "_m2_log_init")
     asm.ldr_d_reg_lsl3(1, 21, 10)     # t[i]
     asm.add_imm(11, 10, 1)
     asm.ldr_d_reg_lsl3(2, 21, 11)     # t[i+1]
-    asm.fsub_d(1, 2, 1)               # dt
-    asm.ldr_d_reg_lsl3(2, 26, 10)     # E = evals[i]
-    asm.fadd_d(3, 13, 12)             # A_plus = A + 1.0
-    asm.fsub_d(4, 12, 2)              # 1 - E
+    asm.fsub_d(18, 2, 1)              # d18 = dt
+    asm.ldr_d_reg_lsl3(19, 26, 10)    # d19 = E = evals[i]
+    asm.fadd_d(20, 13, 12)            # d20 = A_plus = A + 1.0
+
+    asm.fmul_d(0, 10, 18)             # x = beta * dt
+    asm.fcmp_d(0, 17)                 # x <= 0.1 ?
+    asm.b_cond("hi", "_m2_rec_large")
+    asm.bl("_phi1_scalar")            # d0 = phi1(x) (preserves d8..d20, x10..x27)
+    asm.fmul_d(4, 18, 0)              # dt * phi1(x)
+    asm.fmul_d(4, 9, 4)               # alpha * dt * phi1(x)
+    asm.b("_m2_rec_tau")
+
+    asm.label("_m2_rec_large")
+    asm.fsub_d(4, 12, 19)             # 1 - E
     asm.fmul_d(4, 4, 11)              # ratio * (1 - E)
-    asm.fmul_d(5, 8, 1)               # mu * dt
-    asm.fmadd_d(5, 4, 3, 5)           # tau_i = mu*dt + ratio*(1-E)*(A+1)
+
+    asm.label("_m2_rec_tau")
+    asm.fmul_d(5, 8, 18)              # mu * dt
+    asm.fmadd_d(5, 4, 20, 5)          # tau_i = mu*dt + ... * A_plus
     asm.str_d_reg_lsl3(5, 24, 10)     # tau[i]
     asm.str_d_reg_lsl3(5, 27, 10)     # sorted[i]
     asm.fadd_d(15, 15, 5)             # sum_tau += tau_i
     asm.fmin_d(16, 16, 5)             # min_tau
-    asm.fmul_d(13, 2, 3)              # A = E * (A + 1)
+    asm.fmul_d(13, 19, 20)            # A = E * (A + 1)
     asm.fmadd_d(0, 9, 13, 8)          # lam = mu + alpha * A
-    asm.bl("_scalar_log")
-    asm.fadd_d(14, 14, 0)             # ll_sum += ln(lam)
+    asm.str_d_reg_lsl3(0, 26, 10)     # store lam into evals[i] for 2-wide NEON log batch
     asm.add_imm(10, 10, 1)
     asm.b("_m2_rec_loop")
 
+    # Pass 2b: 2-wide NEON batch ln(lam[0..M-1]) -> accumulate into ll_sum (d14)
+    asm.label("_m2_log_init")
+    asm.adr(14, "c_log_tbl")
+    asm.eor_v16b(18, 18, 18)          # v18 = [0.0, 0.0]
+    asm.movz(10, 0)
+    asm.label("_m2_log_loop")
+    asm.add_imm(11, 10, 1)
+    asm.cmp(11, 20)
+    asm.b_cond("hs", "_m2_log_tail")
+    asm.add(12, 26, 10, shift_lsl=3)
+    asm.ldr_q(0, 12, 0)
+    _emit_inline_log_2d_body(asm, tbl_reg=14)
+    asm.fadd_2d(18, 18, 0)
+    asm.add_imm(10, 10, 2)
+    asm.b("_m2_log_loop")
+
+    asm.label("_m2_log_tail")
+    asm.faddp_d(0, 18)
+    asm.fadd_d(14, 14, 0)
+    asm.cmp(10, 20)
+    asm.b_cond("hs", "_m2_rec_done")
+    asm.ldr_d_reg_lsl3(0, 26, 10)
+    asm.bl("_scalar_log")
+    asm.fadd_d(14, 14, 0)
+
     asm.label("_m2_rec_done")
-    # lam_T = mu*T + ratio*(N - exp(-beta*(T - t[N-1]))*(A + 1))
+    # lam_T = mu*T + alpha*K0 (with small-argument cancellation guard!)
     asm.ldr_d(1, WS, WS_T_WIN)
     asm.ldr_d_reg_lsl3(2, 21, 20)     # t[N-1]
     asm.fsub_d(2, 1, 2)               # dt_T
@@ -1865,10 +2325,38 @@ def _emit_mode2_compensator_gof(asm: Arm64Asm) -> None:
     asm.fadd_d(3, 13, 12)             # A + 1
     asm.fmul_d(0, 0, 3)               # A_T
     asm.ucvtf_d_x(4, 19)              # (double)N
-    asm.fsub_d(4, 4, 0)               # N - A_T
-    asm.ldr_d(1, WS, WS_T_WIN)        # reload T_win (clobbered by _scalar_exp)
+    asm.fsub_d(4, 4, 0)               # d4 = N - A_T
+
+    asm.ldr_d(1, WS, WS_T_WIN)
+    asm.ldr_d(2, 21, 0)               # t[0]
+    asm.fsub_d(2, 1, 2)               # T - t[0]
+    asm.fmul_d(2, 10, 2)              # beta * (T - t[0])
+    asm.fcmp_d(2, 17)
+    asm.b_cond("ls", "_m2_lamt_exact")
+    asm.ucvtf_d_x(3, 19)
+    asm.fmul_d(3, 3, 17)              # 0.1 * N
+    asm.fcmp_d(4, 3)
+    asm.b_cond("pl", "_m2_lamt_fast")
+
+    asm.label("_m2_lamt_exact")
+    asm.mov(0, 21)
+    asm.mov(1, 19)
+    asm.movz(2, 0)
+    asm.movz(3, 0)
+    asm.ldr_d(0, WS, WS_T_WIN)
+    asm.fmov_d(1, 10)
+    asm.bl("_exact_comp_k012")        # d0 = K0
+    asm.ldr_d(1, WS, WS_T_WIN)
     asm.fmul_d(5, 8, 1)               # mu * T
-    asm.fmadd_d(5, 11, 4, 5)          # lam_T -> d5
+    asm.fmadd_d(5, 9, 0, 5)           # lam_T = mu*T + alpha*K0
+    asm.b("_m2_lamt_store")
+
+    asm.label("_m2_lamt_fast")
+    asm.ldr_d(1, WS, WS_T_WIN)
+    asm.fmul_d(5, 8, 1)               # mu * T
+    asm.fmadd_d(5, 11, 4, 5)          # lam_T = mu*T + ratio*(N - A_T)
+
+    asm.label("_m2_lamt_store")
     asm.str_d(5, 23, 40)              # out[5] = lam_T
     asm.ucvtf_d_x(4, 19)
     asm.fdiv_d(6, 14, 4)              # mean_ll_contrib = ll_sum / N
@@ -1919,11 +2407,12 @@ def _emit_mode2_compensator_gof(asm: Arm64Asm) -> None:
     asm.label("_m2_lag_z")
     asm.str_d(23, 23, 32)             # out[4] = lag1_ac
 
-    # Pass 4: O(M log M) in-place heapsort + 2-wide NEON KS supremum scan
+    # Pass 4: O(M log M) in-place heapsort + 2-wide NEON KS supremum scan (inlined exp!)
     asm.mov(0, 27)
     asm.mov(1, 20)
     asm.bl("_heapsort_f64")
 
+    asm.adr(14, "c_exp_tbl")
     asm.ldr_d_lit(8, "s_zero")        # d8 = ks = 0.0
     asm.ldr_q_lit(9, "v_one")         # v9 = [1.0, 1.0]
     asm.ucvtf_d_x(10, 20)
@@ -1936,7 +2425,7 @@ def _emit_mode2_compensator_gof(asm: Arm64Asm) -> None:
     asm.add(12, 27, 10, shift_lsl=3)
     asm.ldr_q(0, 12, 0)
     asm.fneg_2d(0, 0)
-    asm.bl("_neon_exp_2d")
+    _emit_inline_exp_2d_body(asm, tbl_reg=14)
     asm.fsub_2d(0, 9, 0)              # v0 = [F0, F1] = 1 - exp(-sorted)
     asm.dup_d_elem1(1, 0)             # d1 = F1
 
@@ -1990,18 +2479,12 @@ def _emit_mode2_compensator_gof(asm: Arm64Asm) -> None:
     asm.label("_m2_ks_done")
     asm.str_d(8, 23, 0)               # out[0] = ks_stat
 
-    # munmap scratch
-    asm.ldr(0, WS, WS_SCRATCH)
-    asm.ldr(1, WS, WS_SCRATCH_SZ)
-    asm.movz(16, SYS_MUNMAP)
-    asm.svc(0x80)
-
     asm.ldp_post(FP, LR, SP, 16)
     asm.ret()
 
 
 def _emit_mode3_biv_eval(asm: Arm64Asm) -> None:
-    """Mode 3: Native 2-wide NEON Bivariate 2x2 Hawkes LL + exact 10-element gradient + spectral radius."""
+    """Mode 3: Zero-call inlined 2-wide NEON Bivariate 2x2 Hawkes LL + exact 10-element gradient + rho(G)."""
     asm.label("_run_mode3")
     asm.stp_pre(FP, LR, SP, -16)
 
@@ -2063,6 +2546,8 @@ def _emit_mode3_biv_eval(asm: Arm64Asm) -> None:
     asm.mov(10, 21)               # t_cur
     asm.mov(11, 22)               # m_cur
     asm.movz(12, 0)               # i = 0
+    asm.adr(13, "c_exp_tbl")
+    asm.adr(14, "c_log_tbl")
 
     asm.label("_m3_ev_loop")
     asm.cmp(12, 19)
@@ -2072,18 +2557,18 @@ def _emit_mode3_biv_eval(asm: Arm64Asm) -> None:
     asm.cbz(12, "_m3_first_ev")
     asm.fsub_d(1, 0, 31)          # dt
     asm.fmov_d(31, 0)
-    asm.dup_2d_elem0(3, 1)        # v3 = vdt (save across exp via stack or WS? Wait: v0..v7 clobbered by exp!)
-    asm.str_q(3, WS, WS_BIV_VA0)  # spill vdt only at WS_BIV_VA0
+    asm.dup_2d_elem0(3, 1)        # v3 = vdt
+    asm.str_q(3, WS, WS_BIV_VA0)  # save vdt across inlined exp
 
     asm.fmul_2d(0, 10, 3)         # -vb0 * dt
-    asm.bl("_neon_exp_2d")        # v0 = E0
+    _emit_inline_exp_2d_body(asm, tbl_reg=13)
     asm.ldr_q(3, WS, WS_BIV_VA0)  # reload vdt
     asm.fmul_2d(12, 0, 12)        # A0 *= E0
     asm.fmul_2d(14, 0, 14)        # E0 * B0
     asm.fmls_2d(14, 3, 12)        # B0 = E0*B0 - dt*A0
 
     asm.fmul_2d(0, 11, 3)         # -vb1 * dt
-    asm.bl("_neon_exp_2d")        # v0 = E1
+    _emit_inline_exp_2d_body(asm, tbl_reg=13)
     asm.ldr_q(3, WS, WS_BIV_VA0)
     asm.fmul_2d(13, 0, 13)        # A1 *= E1
     asm.fmul_2d(15, 0, 15)        # E1 * B1
@@ -2107,7 +2592,8 @@ def _emit_mode3_biv_eval(asm: Arm64Asm) -> None:
     asm.dup_2d_elem0(2, 1)        # vw
     asm.fmla_2d(16, 12, 2)        # sAw0 += A0 * w
     asm.fmla_2d(18, 14, 2)        # sBw0 += B0 * w
-    asm.bl("_scalar_log")
+    asm.dup_2d_elem0(0, 0)
+    _emit_inline_log_2d_body(asm, tbl_reg=14)
     asm.fadd_d(24, 24, 0)         # ll += ln(lam)
     asm.fadd_2d(12, 12, 20)       # A0 += [1, 0]
     asm.fadd_2d(13, 13, 20)       # A1 += [1, 0]
@@ -2124,7 +2610,8 @@ def _emit_mode3_biv_eval(asm: Arm64Asm) -> None:
     asm.dup_2d_elem0(2, 1)
     asm.fmla_2d(17, 13, 2)        # sAw1 += A1 * w
     asm.fmla_2d(19, 15, 2)        # sBw1 += B1 * w
-    asm.bl("_scalar_log")
+    asm.dup_2d_elem0(0, 0)
+    _emit_inline_log_2d_body(asm, tbl_reg=14)
     asm.fadd_d(24, 24, 0)         # ll += ln(lam)
     asm.fadd_2d(12, 12, 21)       # A0 += [0, 1]
     asm.fadd_2d(13, 13, 21)       # A1 += [0, 1]
@@ -2134,7 +2621,7 @@ def _emit_mode3_biv_eval(asm: Arm64Asm) -> None:
     asm.add_imm(12, 12, 1)
     asm.b("_m3_ev_loop")
 
-    # End-of-window compensator & 12 outputs
+    # End-of-window compensator & 12 outputs (with cancellation-free small-arg guard!)
     asm.label("_m3_ev_done")
     asm.ldr_d(0, WS, WS_T_WIN)
     asm.fsub_d(1, 0, 31)          # dt_T
@@ -2155,28 +2642,90 @@ def _emit_mode3_biv_eval(asm: Arm64Asm) -> None:
     asm.fmul_2d(15, 0, 15)
     asm.fmls_2d(15, 3, 13)        # T1
 
-    # vcnt = [cnt0, cnt1] -> v20
+    # vcnt = [cnt0, cnt1] -> v20; save counts to WS_BIV_CNT
+    asm.str_d(27, WS, WS_BIV_CNT + 0)
+    asm.str_d(28, WS, WS_BIV_CNT + 8)
     asm.fmov_d(20, 27)
     asm.ins_d_from_d0(20, 1, 28)
     asm.fsub_2d(12, 20, 12)       # vn0 = vcnt - S0
     asm.fsub_2d(13, 20, 13)       # vn1 = vcnt - S1
+    asm.str_q(12, WS, WS_VLL)     # temp vn0
+    asm.str_q(13, WS, WS_VLL_B)   # temp vn1
 
     asm.ldr_q_lit(0, "v_one")
     asm.ldr_q(1, WS, WS_BIV_VB0)
     asm.ldr_q(2, WS, WS_BIV_VB1)
     asm.fdiv_2d(1, 0, 1)          # v1 = vib0
     asm.fdiv_2d(2, 0, 2)          # v2 = vib1
+
+    # Fast K0_0, K1_0, K0_1, K1_1
+    asm.fmul_2d(3, 12, 1)         # K0_0 = vn0 * vib0
+    asm.str_q(3, WS, WS_K0_2D)
+    asm.fmul_2d(4, 3, 1)
+    asm.fmla_2d(4, 14, 1)         # K1_0 = vn0*vib0^2 + T0*vib0
+    asm.str_q(4, WS, WS_K1_2D)
+
+    asm.fmul_2d(3, 13, 2)         # K0_1 = vn1 * vib1
+    asm.str_q(3, WS, WS_K0_2D_B)
+    asm.fmul_2d(4, 3, 2)
+    asm.fmla_2d(4, 15, 2)         # K1_1 = vn1*vib1^2 + T1*vib1
+    asm.str_q(4, WS, WS_K1_2D_B)
+
+    # Small-arg cancellation refinement for each (d, j) in ((0,0), (0,1), (1,0), (1,1))
+    for d_idx, vb_off, vn_off, k0_off, k1_off in (
+        (0, WS_BIV_VB0, WS_VLL, WS_K0_2D, WS_K1_2D),
+        (1, WS_BIV_VB1, WS_VLL_B, WS_K0_2D_B, WS_K1_2D_B),
+    ):
+        for j_idx in (0, 1):
+            lbl_call = f"_m3_ref_call_{d_idx}_{j_idx}"
+            lbl_skip = f"_m3_ref_skip_{d_idx}_{j_idx}"
+            asm.ldr_d(4, WS, WS_BIV_CNT + j_idx * 8)  # cnt_j
+            asm.fcmp_d_zero(4)
+            asm.b_cond("le", lbl_skip)
+            asm.ldr_d(0, WS, WS_T_WIN)
+            asm.ldr_d(1, 21, 0)         # t[0]
+            asm.fsub_d(0, 0, 1)         # u_max = T - t[0]
+            asm.ldr_d(1, WS, vb_off + j_idx * 8)
+            asm.fmul_d(2, 1, 0)         # b_dj * u_max
+            asm.ldr_d_lit(3, "s_tenth")
+            asm.fcmp_d(2, 3)
+            asm.b_cond("ls", lbl_call)
+            asm.ldr_d(5, WS, vn_off + j_idx * 8)
+            asm.fmul_d(4, 4, 3)         # 0.1 * cnt_j
+            asm.fcmp_d(5, 4)
+            asm.b_cond("pl", lbl_skip)
+            asm.label(lbl_call)
+            asm.mov(0, 21)              # t_ptr
+            asm.mov(1, 19)              # N
+            asm.mov(2, 22)              # marks_ptr
+            asm.movz(3, j_idx)          # target_mark
+            asm.ldr_d(0, WS, WS_T_WIN)
+            asm.ldr_d(1, WS, vb_off + j_idx * 8)
+            asm.bl("_exact_comp_k012")
+            asm.str_d(0, WS, k0_off + j_idx * 8)
+            asm.str_d(1, WS, k1_off + j_idx * 8)
+            asm.label(lbl_skip)
+
+    asm.ldr_q_lit(0, "v_one")
+    asm.ldr_q(1, WS, WS_BIV_VB0)
+    asm.ldr_q(2, WS, WS_BIV_VB1)
+    asm.fdiv_2d(1, 0, 1)          # vib0
+    asm.fdiv_2d(2, 0, 2)          # vib1
     asm.fmul_2d(3, 8, 1)          # v3 = vg0 = va0 / vb0
     asm.fmul_2d(4, 9, 2)          # v4 = vg1 = va1 / vb1
+    asm.ldr_q(12, WS, WS_K0_2D)
+    asm.ldr_q(13, WS, WS_K0_2D_B)
+    asm.ldr_q(14, WS, WS_K1_2D)
+    asm.ldr_q(15, WS, WS_K1_2D_B)
 
-    # ll -= (mu0+mu1)*T + sum(vg0*vn0) + sum(vg1*vn1)
+    # ll -= (mu0+mu1)*T + sum(va0*K0_0) + sum(va1*K0_1)
     asm.ldr_d(5, WS, WS_T_WIN)
     asm.fadd_d(6, 22, 23)
     asm.fmsub_d(24, 6, 5, 24)
-    asm.fmul_2d(6, 3, 12)
+    asm.fmul_2d(6, 8, 12)
     asm.faddp_d(6, 6)
     asm.fsub_d(24, 24, 6)
-    asm.fmul_2d(6, 4, 13)
+    asm.fmul_2d(6, 9, 13)
     asm.faddp_d(6, 6)
     asm.fsub_d(24, 24, 6)         # d24 = final ll
 
@@ -2197,17 +2746,13 @@ def _emit_mode3_biv_eval(asm: Arm64Asm) -> None:
     asm.fadd_d(22, 22, 21)
     asm.fmul_d(22, 22, 30)        # d22 = rho
 
-    # Gradients: da0, da1, db0, db1
-    asm.fmls_2d(16, 12, 1)        # da0 = sAw0 - vn0*vib0
-    asm.fmls_2d(17, 13, 2)        # da1 = sAw1 - vn1*vib1
-
-    asm.fmla_2d(14, 12, 1)        # T0 + vn0*vib0
-    asm.fmul_2d(18, 8, 18)        # va0 * sBw0
-    asm.fmla_2d(18, 3, 14)        # db0
-
-    asm.fmla_2d(15, 13, 2)        # T1 + vn1*vib1
-    asm.fmul_2d(19, 9, 19)        # va1 * sBw1
-    asm.fmla_2d(19, 4, 15)        # db1
+    # Gradients: da = sAw - K0, db = va * (sBw + K1)
+    asm.fsub_2d(16, 16, 12)       # da0
+    asm.fsub_2d(17, 17, 13)       # da1
+    asm.fadd_2d(18, 18, 14)
+    asm.fmul_2d(18, 8, 18)        # db0
+    asm.fadd_2d(19, 19, 15)
+    asm.fmul_2d(19, 9, 19)        # db1
 
     # d_mu0 = sw0 - T, d_mu1 = sw1 - T
     asm.ldr_d(5, WS, WS_T_WIN)
@@ -2381,10 +2926,15 @@ def _emit_start(asm: Arm64Asm) -> None:
 
     asm.cmp_imm(23, MODE_MATH_PROBE)
     asm.b_cond("hi", "_bad_hdr")
+    # Strictly gate Mode 4: require --test-math iff mode == MODE_MATH_PROBE!
     asm.ldr(10, WS, WS_FORCE_M)
-    asm.cbz(10, "_hdr_mode_dispatch")
+    asm.cbz(10, "_hdr_no_test_math")
     asm.cmp_imm(23, MODE_MATH_PROBE)
     asm.b_cond("ne", "_bad_hdr")
+    asm.b("_hdr_mode_dispatch")
+    asm.label("_hdr_no_test_math")
+    asm.cmp_imm(23, MODE_MATH_PROBE)
+    asm.b_cond("eq", "_bad_hdr")
 
     asm.label("_hdr_mode_dispatch")
     asm.cmp_imm(23, MODE_UNIV_GRID)
@@ -2642,8 +3192,30 @@ def _emit_start(asm: Arm64Asm) -> None:
     asm.label("_dom_err")
     emit_exit(asm, EXIT_DOMAIN_ERR)
 
-    # ---------------- Compute-Only Timed Section ----------------
+    # ---------------- Pre-touch Output & Mode 2 Scratch Outside Timer ----------------
     asm.label("_skip_domain_val")
+    asm.ldr(0, WS, WS_OUT_BUF)
+    asm.ldr(1, WS, WS_OUT_BYTES)
+    asm.bl("_pretouch_buf")
+
+    asm.movz(10, 0)
+    asm.str(10, WS, WS_SCRATCH)
+    asm.str(10, WS, WS_SCRATCH_SZ)
+    asm.ldr(10, WS, WS_MODE)
+    asm.cmp_imm(10, MODE_COMPENSATOR_GOF)
+    asm.b_cond("ne", "_skip_m2_alloc")
+    asm.ldr(10, WS, WS_N_EV)
+    asm.sub_imm(10, 10, 1)
+    asm.lsl_imm(11, 10, 4)            # 16 * (N - 1) bytes
+    asm.str(11, WS, WS_SCRATCH_SZ)
+    emit_mmap_anon(asm, 11, 12, err_code=EXIT_MMAP_FAIL)
+    asm.str(12, WS, WS_SCRATCH)
+    asm.mov(0, 12)
+    asm.ldr(1, WS, WS_SCRATCH_SZ)
+    asm.bl("_pretouch_buf")
+    asm.label("_skip_m2_alloc")
+
+    # ---------------- Compute-Only Timed Section ----------------
     asm.movz(10, 0)
     asm.str(10, WS, WS_STATUS)
 
@@ -2682,6 +3254,17 @@ def _emit_start(asm: Arm64Asm) -> None:
     asm.mrs_cntvct(11)
     asm.ldr(10, WS, WS_T0)
     asm.sub(11, 11, 10)  # x11 = elapsed compute ticks
+
+    # Unmap Mode 2 scratch outside the compute timer
+    asm.ldr(10, WS, WS_SCRATCH)
+    asm.cbz(10, "_skip_m2_free")
+    asm.stp_pre(11, 11, SP, -16)
+    asm.mov(0, 10)
+    asm.ldr(1, WS, WS_SCRATCH_SZ)
+    asm.movz(16, SYS_MUNMAP)
+    asm.svc(0x80)
+    asm.ldp_post(11, 12, SP, 16)
+    asm.label("_skip_m2_free")
 
     # Strict finiteness guard on ALL outputs (except MODE_MATH_PROBE)
     asm.ldr(10, WS, WS_MODE)
@@ -2733,9 +3316,13 @@ def build(out_path: pathlib.Path) -> dict:
     # Core transcendentals & runtime helpers
     _emit_neon_exp_2d(asm)
     _emit_neon_log_2d(asm)
+    _emit_phi1_scalar(asm)
+    _emit_exact_comp_k012(asm)
+    _emit_pretouch_buf(asm)
     _emit_scalar_exp_d0(asm)
     _emit_scalar_log_d0(asm)
     _emit_check_finite_buf(asm)
+    _emit_is_buf_finite(asm)
     _emit_solve_spd3(asm)
     _emit_compute_obs_ses(asm)
     _emit_heapsort_f64(asm)

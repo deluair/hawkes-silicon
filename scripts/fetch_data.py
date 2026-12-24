@@ -37,6 +37,21 @@ TRADE_DATE = "2026-12-23"
 SYMBOLS = ("BTCUSDT", "ETHUSDT")
 BASE_URL = "https://data.binance.vision/data/spot/daily/trades"
 
+# Canonical required stream files inside data/streams/ (fail-closed exact membership)
+REQUIRED_STREAM_FILES = frozenset(
+    {
+        "btcusdt_24h_5min_slices.bin",
+        "btcusdt_asia_agg.bin",
+        "btcusdt_us_open_agg.bin",
+        "btcusdt_us_open_jitter.bin",
+        "btcusdt_us_open_raw.bin",
+        "ethusdt_us_open_agg.bin",
+        "ethusdt_us_open_raw.bin",
+        "intraday_hourly_summary.json",
+    }
+)
+ALLOWED_DATA_TOP_LEVEL = frozenset({"manifest.json", "benchmark_results.json", "streams", "raw_cache"})
+
 # Stream file binary format:
 #   Header (32B): magic "HWKSTRM1" (8B), n_events (u64), T_sec (f64), t0_epoch_us (u64)
 #   Body: t_sec[n_events] (f64), marks[n_events] (f64: 0.0=aggressive buy, 1.0=aggressive sell)
@@ -301,7 +316,8 @@ def refresh_data() -> None:
                 p_asia, (au_ts - as0).astype(np.float64) * 1e-6, au_m, 1800.0, as0
             )
 
-            # 24 contiguous 5-minute UTC slices (hour h, :00-:05 UTC) for rolling intraday branching ratio
+            # 24 hourly 5-minute UTC slices (:00-:05 of each UTC hour, separated by 55-minute gaps;
+            # 2 of 24 hours sampled) for intraday diurnal branching-ratio estimation
             # Packed into a single compact JSON-indexed binary pack
             slice_offsets = []
             all_t_slices = []
@@ -373,39 +389,114 @@ def refresh_data() -> None:
     print(f"[fetch] Total tracked stream footprint: {total_b / (1024 * 1024):.2f} MiB")
 
 
-def verify_manifest() -> None:
-    if not MANIFEST_PATH.exists():
-        raise SystemExit(f"FAIL: missing manifest {MANIFEST_PATH}")
-    manifest = json.loads(MANIFEST_PATH.read_text())
+def verify_manifest(root: pathlib.Path | None = None) -> None:
+    """Fail-closed read-only verification of data/manifest.json and the entire data/ tree.
+
+    Enforces:
+      1. Exact membership of REQUIRED_STREAM_FILES in manifest pinned_files.
+      2. Exact binding of each entry's `file` path to `data/streams/<name>` (no redirection/symlinks).
+      3. Zero extra, nested, or symlinked files/directories anywhere inside `data/streams/` or `data/`.
+      4. Exact byte size and SHA-256 hash match for every pinned stream file.
+      5. If `data/raw_cache/` exists locally, exact file set and SHA-256 match against `upstream_sources`.
+    """
+    base = root.resolve() if root is not None else ROOT.resolve()
+    data_dir = base / "data"
+    streams_dir = data_dir / "streams"
+    cache_dir = data_dir / "raw_cache"
+    manifest_path = data_dir / "manifest.json"
+
+    if not manifest_path.exists() or manifest_path.is_symlink():
+        raise SystemExit(f"FAIL: missing or symlinked manifest {manifest_path}")
+    manifest = json.loads(manifest_path.read_text())
     pinned = manifest.get("pinned_files", {})
-    if not pinned:
+    if not isinstance(pinned, dict) or not pinned:
         raise SystemExit("FAIL: manifest has no pinned_files")
 
-    # Enforce exact file set inside data/streams/ (zero unpinned extras, zero missing files)
-    if not STREAMS_DIR.exists():
-        raise SystemExit(f"FAIL: missing directory {STREAMS_DIR}")
-    actual_names = sorted(p.name for p in STREAMS_DIR.iterdir() if p.is_file())
-    expected_names = sorted(pinned.keys())
-    if actual_names != expected_names:
-        extra = sorted(set(actual_names) - set(expected_names))
-        missing = sorted(set(expected_names) - set(actual_names))
+    # 1. Exact required stream filename set in manifest
+    manifest_names = set(pinned.keys())
+    if manifest_names != REQUIRED_STREAM_FILES:
+        missing = sorted(REQUIRED_STREAM_FILES - manifest_names)
+        extra = sorted(manifest_names - REQUIRED_STREAM_FILES)
+        raise SystemExit(f"FAIL: manifest pinned_files mismatch vs required set! missing={missing} extra={extra}")
+
+    # 2. Enforce exact top-level contents of data/ (no stray files or unknown subdirectories)
+    if not data_dir.exists() or not streams_dir.exists() or streams_dir.is_symlink():
+        raise SystemExit(f"FAIL: missing or invalid directory {streams_dir}")
+    for entry in sorted(data_dir.iterdir()):
+        if entry.is_symlink():
+            raise SystemExit(f"FAIL: symlink not allowed inside data/: {entry.name}")
+        if entry.name not in ALLOWED_DATA_TOP_LEVEL:
+            raise SystemExit(f"FAIL: untracked entry inside data/: {entry.name}")
+        if entry.name in ("manifest.json", "benchmark_results.json") and not entry.is_file():
+            raise SystemExit(f"FAIL: expected regular file data/{entry.name}")
+        if entry.name in ("streams", "raw_cache") and not entry.is_dir():
+            raise SystemExit(f"FAIL: expected directory data/{entry.name}")
+
+    # 3. Walk data/streams/ recursively: reject ANY subdirectory, symlink, or extra file!
+    actual_stream_rel: list[str] = []
+    for entry in sorted(streams_dir.rglob("*")):
+        rel = entry.relative_to(streams_dir)
+        if entry.is_symlink():
+            raise SystemExit(f"FAIL: symlink not allowed inside data/streams/: {rel}")
+        if entry.is_dir():
+            raise SystemExit(f"FAIL: nested directory not allowed inside data/streams/: {rel}")
+        if len(rel.parts) != 1:
+            raise SystemExit(f"FAIL: nested file not allowed inside data/streams/: {rel}")
+        actual_stream_rel.append(entry.name)
+
+    expected_names = sorted(REQUIRED_STREAM_FILES)
+    if sorted(actual_stream_rel) != expected_names:
+        extra = sorted(set(actual_stream_rel) - REQUIRED_STREAM_FILES)
+        missing = sorted(REQUIRED_STREAM_FILES - set(actual_stream_rel))
         raise SystemExit(f"FAIL: data/streams file set mismatch! missing={missing} extra={extra}")
 
+    # 4. Bind every required filename directly to data/streams/<name> and check size + SHA-256
     for name in expected_names:
         info = pinned[name]
-        p = ROOT / info["file"]
-        if not p.exists():
-            raise SystemExit(f"FAIL: missing pinned file {info['file']}")
+        expected_rel = f"data/streams/{name}"
+        if info.get("file") != expected_rel:
+            raise SystemExit(
+                f"FAIL: manifest path redirection detected for {name}: "
+                f"got {info.get('file')!r}, expected {expected_rel!r}"
+            )
+        p = streams_dir / name
+        if not p.is_file() or p.is_symlink() or p.resolve().parent != streams_dir.resolve():
+            raise SystemExit(f"FAIL: invalid pinned file path {expected_rel}")
         actual_size = p.stat().st_size
-        if actual_size != info["bytes"]:
-            raise SystemExit(f"FAIL: size mismatch for {info['file']}: {actual_size} != {info['bytes']}")
+        if actual_size != info.get("bytes"):
+            raise SystemExit(f"FAIL: size mismatch for {expected_rel}: {actual_size} != {info.get('bytes')}")
         actual_sha = sha256_file(p)
-        if actual_sha != info["sha256"]:
-            raise SystemExit(f"FAIL: SHA-256 mismatch for {info['file']}: {actual_sha} != {info['sha256']}")
+        if actual_sha != info.get("sha256"):
+            raise SystemExit(f"FAIL: SHA-256 mismatch for {expected_rel}: {actual_sha} != {info.get('sha256')}")
+
+    # 5. If local raw_cache exists, enforce exact expected Binance files + official SHA-256s
+    if cache_dir.exists():
+        upstream = manifest.get("upstream_sources", {})
+        expected_cache: set[str] = set()
+        for sym in SYMBOLS:
+            zip_name = f"{sym}-trades-{manifest['trade_date_utc']}.zip"
+            expected_cache.add(zip_name)
+            expected_cache.add(f"{zip_name}.CHECKSUM")
+        actual_cache: set[str] = set()
+        for entry in sorted(cache_dir.rglob("*")):
+            rel = entry.relative_to(cache_dir)
+            if entry.is_symlink() or entry.is_dir() or len(rel.parts) != 1:
+                raise SystemExit(f"FAIL: disallowed entry inside data/raw_cache/: {rel}")
+            actual_cache.add(entry.name)
+        if actual_cache and actual_cache != expected_cache:
+            raise SystemExit(f"FAIL: data/raw_cache/ file set mismatch: {sorted(actual_cache)} != {sorted(expected_cache)}")
+        for sym in SYMBOLS:
+            zip_name = f"{sym}-trades-{manifest['trade_date_utc']}.zip"
+            zp = cache_dir / zip_name
+            if zp.exists():
+                exp_sha = upstream[sym]["zip_sha256"]
+                act_sha = sha256_file(zp)
+                if act_sha != exp_sha:
+                    raise SystemExit(f"FAIL: raw_cache SHA-256 mismatch for {zip_name}: {act_sha} != {exp_sha}")
 
     print(
         f"PASS: verified {len(expected_names)} pinned files in data/streams/ "
-        f"(trade_date={manifest['trade_date_utc']}, exact file set + SHA-256 intact)"
+        f"(trade_date={manifest['trade_date_utc']}, exact fail-closed file set + SHA-256 intact)"
     )
 
 

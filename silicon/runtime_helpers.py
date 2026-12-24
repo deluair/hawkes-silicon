@@ -227,10 +227,14 @@ def emit_open_read_private_copy_subroutine(
     asm.label(eof_ok)
     asm.cbnz(0, rd_fail)  # File grew concurrently!
 
-    # 8. Close fd_in immediately
+    # 8. Close fd_in immediately and check close() return status
     asm.mov(0, 11)
     asm.movz(16, SYS_CLOSE)
     asm.svc(0x80)
+    close_in_ok = f"{fn_label}_close_in_ok"
+    asm.b_cond("cc", close_in_ok)
+    emit_exit(asm, 2)
+    asm.label(close_in_ok)
 
     asm.mov(0, 13)
     asm.mov(1, 12)
@@ -363,6 +367,10 @@ def emit_write_file_subroutine(asm: Arm64Asm, fn_label: str = "_write_file") -> 
     asm.mov(0, 11)
     asm.movz(16, SYS_CLOSE)
     asm.svc(0x80)
+    close_out_ok = f"{fn_label}_close_out_ok"
+    asm.b_cond("cc", close_out_ok)
+    emit_exit(asm, 5)
+    asm.label(close_out_ok)
 
     asm.add_imm(SP, SP, 160)
     asm.ldp_post(FP, LR, SP, 16)

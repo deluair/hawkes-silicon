@@ -3,8 +3,13 @@
  * Compiled with: clang -O3 -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror
  *
  * Implements the EXACT same binary wire protocol, private input copy, TOCTOU-free
- * (st_dev, st_ino) aliasing guard, IEEE-754 finiteness + domain validation, CNTVCT_EL0
- * timing boundaries, and all 5 modes as dist/hawkes_arm64.
+ * (st_dev, st_ino) aliasing guard, checked close() returns, IEEE-754 finiteness +
+ * domain validation, cancellation-free small-argument Taylor compensator integration,
+ * active-set box-projected damped Newton MLE, pre-touched output/scratch buffers,
+ * CNTVCT_EL0 timing boundaries, and all 5 modes as dist/hawkes_arm64.
+ *
+ * Portable across AArch64 and non-ARM POSIX targets (uses <time.h> CLOCK_MONOTONIC
+ * fallback when __aarch64__ is not defined).
  */
 
 #include <errno.h>
@@ -15,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAGIC_IN  0x314B57484C49534EULL
@@ -71,6 +77,85 @@ static inline int is_finite_f64(double x) {
     return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
 }
 
+static void pretouch_buf(unsigned char *buf, size_t len) {
+    if (len == 0) return;
+    volatile unsigned char *p = (volatile unsigned char *)buf;
+    for (size_t off = 0; off < len; off += 16384U) {
+        p[off] = 0;
+    }
+    p[len - 1U] = 0;
+}
+
+static inline double phi1_scalar(double x) {
+    static const double c[9] = {
+        1.0 / 362880.0, 1.0 / 40320.0, 1.0 / 5040.0, 1.0 / 720.0,
+        1.0 / 120.0,    1.0 / 24.0,    1.0 / 6.0,    0.5,         1.0
+    };
+    double p = c[0];
+    for (int i = 1; i < 9; i++) p = c[i] - x * p;
+    return p;
+}
+
+static inline double phi2_scalar(double x) {
+    static const double c[9] = {
+        9.0 / 3628800.0, 8.0 / 362880.0, 7.0 / 40320.0, 6.0 / 5040.0,
+        5.0 / 720.0,     4.0 / 120.0,    3.0 / 24.0,    2.0 / 6.0,     0.5
+    };
+    double p = c[0];
+    for (int i = 1; i < 9; i++) p = c[i] - x * p;
+    return p;
+}
+
+static inline double phi3_scalar(double x) {
+    static const double c[9] = {
+        90.0 / 39916800.0, 72.0 / 3628800.0, 56.0 / 362880.0, 42.0 / 40320.0,
+        30.0 / 5040.0,     20.0 / 720.0,     12.0 / 120.0,    6.0 / 24.0,     2.0 / 6.0
+    };
+    double p = c[0];
+    for (int i = 1; i < 9; i++) p = c[i] - x * p;
+    return p;
+}
+
+static void exact_comp_k012(
+    const double *t,
+    size_t n,
+    const double *marks,
+    int target_mark,
+    double T,
+    double beta,
+    double *out_k0,
+    double *out_k1,
+    double *out_k2
+) {
+    double k0 = 0.0, k1 = 0.0, k2 = 0.0;
+    double inv_b = 1.0 / beta;
+    double inv_b2 = inv_b * inv_b;
+    double inv_b3 = inv_b2 * inv_b;
+    for (size_t i = 0; i < n; i++) {
+        if (marks) {
+            int mk = (marks[i] >= 0.5) ? 1 : 0;
+            if (mk != target_mark) continue;
+        }
+        double u = T - t[i];
+        double x = beta * u;
+        if (x <= 0.1) {
+            double u2 = u * u;
+            k0 += u * phi1_scalar(x);
+            k1 += u2 * phi2_scalar(x);
+            k2 += (u2 * u) * phi3_scalar(x);
+        } else {
+            double e = exp(-x);
+            double om = 1.0 - e;
+            k0 += om * inv_b;
+            k1 += (om - x * e) * inv_b2;
+            k2 += (2.0 * om - (2.0 * x + x * x) * e) * inv_b3;
+        }
+    }
+    *out_k0 = k0;
+    if (out_k1) *out_k1 = k1;
+    if (out_k2) *out_k2 = k2;
+}
+
 static unsigned char *read_private_copy(
     const char *in_path,
     const char *out_path,
@@ -90,7 +175,7 @@ static unsigned char *read_private_copy(
         rc = fstat(fd, &st_in);
     } while (rc < 0 && errno == EINTR);
     if (rc < 0) {
-        close(fd);
+        (void)close(fd);
         exit(EXIT_IN_IO);
     }
     *out_dev = st_in.st_dev;
@@ -99,19 +184,19 @@ static unsigned char *read_private_copy(
     struct stat st_out;
     if (stat(out_path, &st_out) == 0) {
         if (st_out.st_dev == st_in.st_dev && st_out.st_ino == st_in.st_ino) {
-            close(fd);
+            (void)close(fd);
             exit(EXIT_ALIAS_GUARD);
         }
     }
 
     if (st_in.st_size < (off_t)HEADER_BYTES || (uint64_t)st_in.st_size > MAX_INPUT_BYTES) {
-        close(fd);
+        (void)close(fd);
         exit(EXIT_IN_IO);
     }
     size_t sz = (size_t)st_in.st_size;
     unsigned char *buf = (unsigned char *)malloc(sz);
     if (!buf) {
-        close(fd);
+        (void)close(fd);
         exit(EXIT_MMAP_FAIL);
     }
 
@@ -121,12 +206,12 @@ static unsigned char *read_private_copy(
         if (n < 0) {
             if (errno == EINTR) continue;
             free(buf);
-            close(fd);
+            (void)close(fd);
             exit(EXIT_IN_IO);
         }
         if (n == 0) {
             free(buf);
-            close(fd);
+            (void)close(fd);
             exit(EXIT_IN_IO);
         }
         got += (size_t)n;
@@ -138,10 +223,13 @@ static unsigned char *read_private_copy(
     } while (extra < 0 && errno == EINTR);
     if (extra != 0) {
         free(buf);
-        close(fd);
+        (void)close(fd);
         exit(EXIT_IN_IO);
     }
-    close(fd);
+    if (close(fd) != 0) {
+        free(buf);
+        exit(EXIT_IN_IO);
+    }
     *out_size = sz;
     return buf;
 }
@@ -165,18 +253,18 @@ static void write_output_safe(
         rc = fstat(fd, &st_out);
     } while (rc < 0 && errno == EINTR);
     if (rc < 0) {
-        close(fd);
+        (void)close(fd);
         exit(EXIT_OUT_OPEN);
     }
     if (st_out.st_dev == in_dev && st_out.st_ino == in_ino) {
-        close(fd);
+        (void)close(fd);
         exit(EXIT_ALIAS_GUARD);
     }
     do {
         rc = ftruncate(fd, 0);
     } while (rc < 0 && errno == EINTR);
     if (rc < 0) {
-        close(fd);
+        (void)close(fd);
         exit(EXIT_OUT_WRITE);
     }
 
@@ -185,18 +273,73 @@ static void write_output_safe(
         ssize_t n = write(fd, buf + sent, len - sent);
         if (n < 0) {
             if (errno == EINTR) continue;
-            close(fd);
+            (void)close(fd);
             exit(EXIT_OUT_WRITE);
         }
         if (n == 0) {
-            close(fd);
+            (void)close(fd);
             exit(EXIT_OUT_WRITE);
         }
         sent += (size_t)n;
     }
-    close(fd);
+    if (close(fd) != 0) {
+        exit(EXIT_OUT_WRITE);
+    }
 }
 
+/* Mode 0 evaluator: LL + 3-element gradient ONLY (zero wasted Hessian moments!). */
+static void univ_eval_grad(
+    const double *t,
+    size_t n,
+    double T,
+    double mu,
+    double alpha,
+    double beta,
+    double *out_ll,
+    double g[3]
+) {
+    double A = 0.0, B = 0.0;
+    double ll = log(mu);
+    double s_w = 1.0 / mu;
+    double s_Aw = 0.0, s_Bw = 0.0;
+    A = 1.0;
+
+    for (size_t i = 1; i < n; i++) {
+        double dt = t[i] - t[i - 1];
+        double E = exp(-beta * dt);
+        A = E * A;
+        B = E * B - dt * A;
+        double lam = mu + alpha * A;
+        double w = 1.0 / lam;
+        ll += log(lam);
+        s_w += w;
+        s_Aw += A * w;
+        s_Bw += B * w;
+        A += 1.0;
+    }
+
+    double dt_T = T - t[n - 1];
+    double E_T = exp(-beta * dt_T);
+    double S0 = E_T * A;
+    double S1 = E_T * B - dt_T * S0;
+    double N_m_S0 = (double)n - S0;
+
+    double K0, K1;
+    if (beta * (T - t[0]) <= 0.1 || N_m_S0 < 0.1 * (double)n) {
+        exact_comp_k012(t, n, NULL, 0, T, beta, &K0, &K1, NULL);
+    } else {
+        double inv_b = 1.0 / beta;
+        K0 = N_m_S0 * inv_b;
+        K1 = N_m_S0 * (inv_b * inv_b) + S1 * inv_b;
+    }
+
+    *out_ll = ll - mu * T - alpha * K0;
+    g[0] = s_w - T;
+    g[1] = s_Aw - K0;
+    g[2] = alpha * (s_Bw + K1);
+}
+
+/* Mode 1 evaluator: LL + 3-element gradient + exact 3x3 observed-information Hessian. */
 static void univ_eval_full(
     const double *t,
     size_t n,
@@ -206,23 +349,24 @@ static void univ_eval_full(
     double beta,
     double *out_ll,
     double g[3],
-    double h[6] /* h00, h01, h02, h11, h12, h22 */
+    double h[6]
 ) {
     double A = 0.0, B = 0.0, C = 0.0;
-    double ll = 0.0;
-    double s_w = 0.0, s_Aw = 0.0, s_Bw = 0.0, s_Cw = 0.0;
-    double s_w2 = 0.0, s_Aw2 = 0.0, s_A2w2 = 0.0;
+    double ll = log(mu);
+    double s_w = 1.0 / mu;
+    double s_w2 = s_w * s_w;
+    double s_Aw = 0.0, s_Bw = 0.0, s_Cw = 0.0;
+    double s_Aw2 = 0.0, s_A2w2 = 0.0;
     double s_Bw2 = 0.0, s_ABw2 = 0.0, s_B2w2 = 0.0;
+    A = 1.0;
 
-    for (size_t i = 0; i < n; i++) {
-        if (i > 0) {
-            double dt = t[i] - t[i - 1];
-            double E = exp(-beta * dt);
-            double B_dec = E * B;
-            A = E * A;
-            B = B_dec - dt * A;
-            C = E * C - 2.0 * dt * B_dec + (dt * dt) * A;
-        }
+    for (size_t i = 1; i < n; i++) {
+        double dt = t[i] - t[i - 1];
+        double E = exp(-beta * dt);
+        double B_dec = E * B;
+        A = E * A;
+        B = B_dec - dt * A;
+        C = E * C - 2.0 * dt * B_dec + (dt * dt) * A;
         double lam = mu + alpha * A;
         double w = 1.0 / lam;
         double w2 = w * w;
@@ -239,33 +383,38 @@ static void univ_eval_full(
         s_B2w2 += (B * B) * w2;
         A += 1.0;
     }
+
     double dt_T = T - t[n - 1];
     double E_T = exp(-beta * dt_T);
     double B_dec_T = E_T * B;
     double S0 = E_T * A;
     double S1 = B_dec_T - dt_T * S0;
     double S2 = E_T * C - 2.0 * dt_T * B_dec_T + (dt_T * dt_T) * S0;
-
     double N_m_S0 = (double)n - S0;
-    double inv_b = 1.0 / beta;
-    double inv_b2 = inv_b * inv_b;
-    double inv_b3 = inv_b2 * inv_b;
 
-    *out_ll = ll - mu * T - alpha * inv_b * N_m_S0;
-    g[0] = s_w - T;
-    g[1] = s_Aw - N_m_S0 * inv_b;
-    g[2] = alpha * s_Bw + alpha * inv_b2 * N_m_S0 + alpha * inv_b * S1;
-
-    if (h) {
-        h[0] = -s_w2;
-        h[1] = -s_Aw2;
-        h[2] = -alpha * s_Bw2;
-        h[3] = -s_A2w2;
-        h[4] = s_Bw - alpha * s_ABw2 + N_m_S0 * inv_b2 + S1 * inv_b;
-        h[5] = alpha * s_Cw - (alpha * alpha) * s_B2w2
-               - 2.0 * alpha * inv_b3 * N_m_S0 - 2.0 * alpha * inv_b2 * S1
-               + alpha * inv_b * S2;
+    double K0, K1, K2;
+    if (beta * (T - t[0]) <= 0.1 || N_m_S0 < 0.1 * (double)n) {
+        exact_comp_k012(t, n, NULL, 0, T, beta, &K0, &K1, &K2);
+    } else {
+        double inv_b = 1.0 / beta;
+        double inv_b2 = inv_b * inv_b;
+        double inv_b3 = inv_b2 * inv_b;
+        K0 = N_m_S0 * inv_b;
+        K1 = N_m_S0 * inv_b2 + S1 * inv_b;
+        K2 = 2.0 * N_m_S0 * inv_b3 + 2.0 * S1 * inv_b2 - S2 * inv_b;
     }
+
+    *out_ll = ll - mu * T - alpha * K0;
+    g[0] = s_w - T;
+    g[1] = s_Aw - K0;
+    g[2] = alpha * (s_Bw + K1);
+
+    h[0] = -s_w2;
+    h[1] = -s_Aw2;
+    h[2] = -alpha * s_Bw2;
+    h[3] = -s_A2w2;
+    h[4] = s_Bw - alpha * s_ABw2 + K1;
+    h[5] = alpha * s_Cw - (alpha * alpha) * s_B2w2 - alpha * K2;
 }
 
 static int solve_spd3(
@@ -274,16 +423,16 @@ static int solve_spd3(
     const double rhs[3],
     double x[3]
 ) {
-    if (a00 <= 1e-18) return 0;
+    if (!(a00 > 1e-18)) return 0;
     double l00 = sqrt(a00);
     double l10 = a01 / l00;
     double l20 = a02 / l00;
     double d1 = a11 - l10 * l10;
-    if (d1 <= 1e-18) return 0;
+    if (!(d1 > 1e-18)) return 0;
     double l11 = sqrt(d1);
     double l21 = (a12 - l20 * l10) / l11;
     double d2 = a22 - l20 * l20 - l21 * l21;
-    if (d2 <= 1e-18) return 0;
+    if (!(d2 > 1e-18)) return 0;
     double l22 = sqrt(d2);
 
     double y0 = rhs[0] / l00;
@@ -293,6 +442,7 @@ static int solve_spd3(
     x[2] = y2 / l22;
     x[1] = (y1 - l21 * x[2]) / l11;
     x[0] = (y0 - l10 * x[1] - l20 * x[2]) / l00;
+    if (!is_finite_f64(x[0]) || !is_finite_f64(x[1]) || !is_finite_f64(x[2])) return 0;
     return 1;
 }
 
@@ -388,17 +538,11 @@ int main(int argc, char **argv) {
     uint64_t n_par = hdr[3];
     uint64_t max_iter = hdr[4];
     uint64_t flags = hdr[5];
-    if (magic != MAGIC_IN || hdr[6] != 0 || hdr[7] != 0) {
+    if (magic != MAGIC_IN || hdr[6] != 0 || hdr[7] != 0 || mode > MODE_MATH_PROBE) {
         free(in_buf);
         return EXIT_BAD_HEADER;
     }
-    if (force_math) {
-        if (mode != MODE_MATH_PROBE) {
-            free(in_buf);
-            return EXIT_BAD_HEADER;
-        }
-    }
-    if (mode > MODE_MATH_PROBE) {
+    if ((force_math && mode != MODE_MATH_PROBE) || (!force_math && mode == MODE_MATH_PROBE)) {
         free(in_buf);
         return EXIT_BAD_HEADER;
     }
@@ -541,8 +685,22 @@ int main(int argc, char **argv) {
         free(in_buf);
         return EXIT_MMAP_FAIL;
     }
+    pretouch_buf(out_buf, out_bytes);
     double *out_data = (double *)(out_buf + HEADER_BYTES);
     uint64_t status_flags = 0;
+
+    /* Pre-allocate and pre-touch Mode 2 scratch outside the compute timer (matching ARM64) */
+    double *m2_sorted = NULL;
+    if (mode == MODE_COMPENSATOR_GOF) {
+        size_t m = (size_t)n_ev - 1U;
+        m2_sorted = (double *)malloc(m * sizeof(double));
+        if (!m2_sorted) {
+            free(out_buf);
+            free(in_buf);
+            return EXIT_MMAP_FAIL;
+        }
+        pretouch_buf((unsigned char *)m2_sorted, m * sizeof(double));
+    }
 
     uint64_t cntfrq = read_cntfrq();
     uint64_t t0 = read_cntvct();
@@ -553,7 +711,7 @@ int main(int argc, char **argv) {
         const double *be_a = al_a + n_par;
         for (size_t k = 0; k < (size_t)n_par; k++) {
             double ll, g[3];
-            univ_eval_full(t_arr, (size_t)n_ev, T_win, mu_a[k], al_a[k], be_a[k], &ll, g, NULL);
+            univ_eval_grad(t_arr, (size_t)n_ev, T_win, mu_a[k], al_a[k], be_a[k], &ll, g);
             out_data[0 * n_par + k] = ll;
             out_data[1 * n_par + k] = g[0];
             out_data[2 * n_par + k] = g[1];
@@ -610,26 +768,48 @@ int main(int argc, char **argv) {
                     ht[4] = bsp * (al * h[3] + be * h[4]) + bsp * g[1];
                     ht[5] = al * al * h[3] + 2.0 * al * be * h[4] + be * be * h[5] + gt[2];
                 }
-                double gmax = fmax(fabs(gt[0]), fmax(fabs(gt[1]), fabs(gt[2])));
-                double gtol = 1e-10 * fmax(1.0, fabs(ll));
-                if (gmax < gtol) {
+                if (!is_finite_f64(ll) ||
+                    !is_finite_f64(gt[0]) || !is_finite_f64(gt[1]) || !is_finite_f64(gt[2]) ||
+                    !is_finite_f64(ht[0]) || !is_finite_f64(ht[1]) || !is_finite_f64(ht[2]) ||
+                    !is_finite_f64(ht[3]) || !is_finite_f64(ht[4]) || !is_finite_f64(ht[5])) {
+                    break;
+                }
+
+                /* Active-set box projection on [-25, 25]^3 */
+                int act[3] = {0, 0, 0};
+                double gp[3];
+                for (int j = 0; j < 3; j++) {
+                    if ((th[j] <= -25.0 && gt[j] < 0.0) || (th[j] >= 25.0 && gt[j] > 0.0)) {
+                        act[j] = 1;
+                        gp[j] = 0.0;
+                    } else {
+                        gp[j] = gt[j];
+                    }
+                }
+                double gtol = 1e-10 * (fabs(ll) > 1.0 ? fabs(ll) : 1.0);
+                if (fabs(gp[0]) < gtol && fabs(gp[1]) < gtol && fabs(gp[2]) < gtol) {
                     converged = 1;
                     break;
                 }
+
                 double step[3];
                 int ok = 0;
                 while (damp <= 1e12) {
-                    ok = solve_spd3(
-                        -ht[0] + damp, -ht[1], -ht[2],
-                        -ht[3] + damp, -ht[4], -ht[5] + damp,
-                        gt, step
-                    );
+                    double a00 = -ht[0] + damp, a01 = -ht[1], a02 = -ht[2];
+                    double a11 = -ht[3] + damp, a12 = -ht[4], a22 = -ht[5] + damp;
+                    double rhs[3] = {gp[0], gp[1], gp[2]};
+                    if (act[0]) { a00 = 1.0; a01 = 0.0; a02 = 0.0; rhs[0] = 0.0; }
+                    if (act[1]) { a01 = 0.0; a11 = 1.0; a12 = 0.0; rhs[1] = 0.0; }
+                    if (act[2]) { a02 = 0.0; a12 = 0.0; a22 = 1.0; rhs[2] = 0.0; }
+                    ok = solve_spd3(a00, a01, a02, a11, a12, a22, rhs, step);
                     if (ok) break;
                     damp *= 10.0;
                 }
                 if (!ok) break;
 
-                double smax = fmax(fabs(step[0]), fmax(fabs(step[1]), fabs(step[2])));
+                double smax = fabs(step[0]);
+                if (fabs(step[1]) > smax) smax = fabs(step[1]);
+                if (fabs(step[2]) > smax) smax = fabs(step[2]);
                 if (damp <= 1.0 && smax < 1e-10) {
                     converged = 1;
                     break;
@@ -641,11 +821,18 @@ int main(int argc, char **argv) {
                     step[2] *= sc;
                 }
                 double th_c[3];
+                double actual_smax = 0.0;
                 for (int j = 0; j < 3; j++) {
                     double v = th[j] + step[j];
                     if (v < -25.0) v = -25.0;
                     if (v > 25.0) v = 25.0;
                     th_c[j] = v;
+                    double dv = fabs(v - th[j]);
+                    if (dv > actual_smax) actual_smax = dv;
+                }
+                if (damp <= 1.0 && actual_smax < 1e-12) {
+                    converged = 1;
+                    break;
                 }
                 double mu_c = exp(th_c[0]);
                 double be_c = exp(th_c[2]);
@@ -658,15 +845,16 @@ int main(int argc, char **argv) {
                     ll = ll_c;
                     memcpy(g, g_c, sizeof(g));
                     memcpy(h, h_c, sizeof(h));
-                    damp = fmax(damp * 0.25, 1e-12);
-                    if (smax < 1e-10) {
+                    damp = damp * 0.25;
+                    if (damp < 1e-12) damp = 1e-12;
+                    if (actual_smax < 1e-10) {
                         converged = 1;
                         it++;
                         break;
                     }
                 } else {
                     damp *= 10.0;
-                    if (damp > 1e12) break;
+                    if (!(damp <= 1e12)) break;
                 }
             }
             if (converged) status_flags++;
@@ -688,12 +876,7 @@ int main(int argc, char **argv) {
         double mu = p[0], al = p[1], be = p[2];
         size_t m = (size_t)n_ev - 1U;
         double *tau = out_data + 8;
-        double *sorted = (double *)malloc(m * sizeof(double));
-        if (!sorted) {
-            free(out_buf);
-            free(in_buf);
-            return EXIT_MMAP_FAIL;
-        }
+        double *sorted = m2_sorted;
         double ratio = al / be;
         double A = 0.0;
         double ll_sum = log(mu);
@@ -701,9 +884,12 @@ int main(int argc, char **argv) {
         double min_tau = 1e300;
         for (size_t i = 0; i < m; i++) {
             double dt = t_arr[i + 1] - t_arr[i];
-            double E = exp(-be * dt);
+            double x = be * dt;
+            double E = exp(-x);
             double A_plus = A + 1.0;
-            double ti = mu * dt + ratio * (1.0 - E) * A_plus;
+            double ti = (x <= 0.1)
+                ? (mu * dt + al * (dt * phi1_scalar(x)) * A_plus)
+                : (mu * dt + ratio * (1.0 - E) * A_plus);
             tau[i] = ti;
             sorted[i] = ti;
             sum_tau += ti;
@@ -713,7 +899,14 @@ int main(int argc, char **argv) {
         }
         double dt_T = T_win - t_arr[n_ev - 1];
         double A_T = exp(-be * dt_T) * (A + 1.0);
-        double lam_T = mu * T_win + ratio * ((double)n_ev - A_T);
+        double lam_T;
+        if (be * (T_win - t_arr[0]) <= 0.1 || ((double)n_ev - A_T) < 0.1 * (double)n_ev) {
+            double k0_t = 0.0;
+            exact_comp_k012(t_arr, (size_t)n_ev, NULL, 0, T_win, be, &k0_t, NULL, NULL);
+            lam_T = mu * T_win + al * k0_t;
+        } else {
+            lam_T = mu * T_win + ratio * ((double)n_ev - A_T);
+        }
 
         double mean_tau = sum_tau / (double)m;
         double ss = 0.0, cov1 = 0.0;
@@ -736,7 +929,6 @@ int main(int argc, char **argv) {
             if (d_hi > ks) ks = d_hi;
             if (d_lo > ks) ks = d_lo;
         }
-        free(sorted);
         out_data[0] = ks;
         out_data[1] = mean_tau;
         out_data[2] = var_tau;
@@ -799,13 +991,26 @@ int main(int argc, char **argv) {
             double T00 = e00 * B00 - dt_T * S00, T01 = e01 * B01 - dt_T * S01;
             double T10 = e10 * B10 - dt_T * S10, T11 = e11 * B11 - dt_T * S11;
 
-            double n00 = cnt0 - S00, n01 = cnt1 - S01, n10 = cnt0 - S10, n11 = cnt1 - S11;
-            double ib00 = 1.0 / b00, ib01 = 1.0 / b01, ib10 = 1.0 / b10, ib11 = 1.0 / b11;
-            ll -= (mu0 + mu1) * T_win
-                  + a00 * ib00 * n00 + a01 * ib01 * n01
-                  + a10 * ib10 * n10 + a11 * ib11 * n11;
+            double b_mat[4] = {b00, b01, b10, b11};
+            double s_mat[4] = {S00, S01, S10, S11};
+            double t_mat[4] = {T00, T01, T10, T11};
+            double c_arr[2] = {cnt0, cnt1};
+            double K0[4], K1[4];
+            double u_max = T_win - t_arr[0];
+            for (int idx = 0; idx < 4; idx++) {
+                int j = idx & 1;
+                double nj_m_s = c_arr[j] - s_mat[idx];
+                if (c_arr[j] > 0.0 && (b_mat[idx] * u_max <= 0.1 || nj_m_s < 0.1 * c_arr[j])) {
+                    exact_comp_k012(t_arr, (size_t)n_ev, m_arr, j, T_win, b_mat[idx], &K0[idx], &K1[idx], NULL);
+                } else {
+                    double ib = 1.0 / b_mat[idx];
+                    K0[idx] = nj_m_s * ib;
+                    K1[idx] = nj_m_s * (ib * ib) + t_mat[idx] * ib;
+                }
+            }
 
-            double g00 = a00 * ib00, g01 = a01 * ib01, g10 = a10 * ib10, g11 = a11 * ib11;
+            ll -= (mu0 + mu1) * T_win + a00 * K0[0] + a01 * K0[1] + a10 * K0[2] + a11 * K0[3];
+            double g00 = a00 / b00, g01 = a01 / b01, g10 = a10 / b10, g11 = a11 / b11;
             double disc = (g00 - g11) * (g00 - g11) + 4.0 * g01 * g10;
             double rho = 0.5 * ((g00 + g11) + sqrt(disc > 0.0 ? disc : 0.0));
 
@@ -813,14 +1018,14 @@ int main(int argc, char **argv) {
             out_data[1 * n_par + k] = rho;
             out_data[2 * n_par + k] = sw0 - T_win;
             out_data[3 * n_par + k] = sw1 - T_win;
-            out_data[4 * n_par + k] = sAw00 - n00 * ib00;
-            out_data[5 * n_par + k] = sAw01 - n01 * ib01;
-            out_data[6 * n_par + k] = sAw10 - n10 * ib10;
-            out_data[7 * n_par + k] = sAw11 - n11 * ib11;
-            out_data[8 * n_par + k] = a00 * sBw00 + a00 * ib00 * (n00 * ib00 + T00);
-            out_data[9 * n_par + k] = a01 * sBw01 + a01 * ib01 * (n01 * ib01 + T01);
-            out_data[10 * n_par + k] = a10 * sBw10 + a10 * ib10 * (n10 * ib10 + T10);
-            out_data[11 * n_par + k] = a11 * sBw11 + a11 * ib11 * (n11 * ib11 + T11);
+            out_data[4 * n_par + k] = sAw00 - K0[0];
+            out_data[5 * n_par + k] = sAw01 - K0[1];
+            out_data[6 * n_par + k] = sAw10 - K0[2];
+            out_data[7 * n_par + k] = sAw11 - K0[3];
+            out_data[8 * n_par + k] = a00 * (sBw00 + K1[0]);
+            out_data[9 * n_par + k] = a01 * (sBw01 + K1[1]);
+            out_data[10 * n_par + k] = a10 * (sBw10 + K1[2]);
+            out_data[11 * n_par + k] = a11 * (sBw11 + K1[3]);
         }
     } else {
         for (size_t i = 0; i < (size_t)n_ev; i++) {
@@ -831,6 +1036,8 @@ int main(int argc, char **argv) {
 
     uint64_t t1 = read_cntvct();
     uint64_t ticks = t1 - t0;
+
+    free(m2_sorted);
 
     if (mode != MODE_MATH_PROBE) {
         for (size_t i = 0; i < (size_t)n_out_doubles; i++) {

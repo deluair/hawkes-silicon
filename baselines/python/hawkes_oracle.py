@@ -14,6 +14,103 @@ import numpy as np
 from scipy import optimize, stats
 
 
+def _phi1_scalar(x: float) -> float:
+    """Exact (1 - exp(-x)) / x without catastrophic cancellation for x >= 0."""
+    if x <= 0.1:
+        p = 1.0 / 362880.0
+        for d in (40320.0, 5040.0, 720.0, 120.0, 24.0, 6.0, 2.0, 1.0):
+            p = (1.0 / d) - x * p
+        return p
+    return -math.expm1(-x) / x
+
+
+def _phi2_scalar(x: float) -> float:
+    """Exact (1 - (1 + x) * exp(-x)) / x^2 without catastrophic cancellation for x >= 0."""
+    if x <= 0.1:
+        return (
+            0.5
+            - x
+            * (
+                1.0 / 3.0
+                - x
+                * (
+                    1.0 / 8.0
+                    - x
+                    * (
+                        1.0 / 30.0
+                        - x
+                        * (
+                            1.0 / 144.0
+                            - x
+                            * (
+                                1.0 / 840.0
+                                - x * (1.0 / 5760.0 - x * (1.0 / 45360.0 - x * (1.0 / 403200.0)))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    e = math.exp(-x)
+    return (1.0 - (1.0 + x) * e) / (x * x)
+
+
+def _phi3_scalar(x: float) -> float:
+    """Exact (2 - (2 + 2*x + x^2) * exp(-x)) / x^3 without catastrophic cancellation for x >= 0."""
+    if x <= 0.1:
+        return (
+            1.0 / 3.0
+            - x
+            * (
+                1.0 / 4.0
+                - x
+                * (
+                    1.0 / 10.0
+                    - x
+                    * (
+                        1.0 / 36.0
+                        - x
+                        * (
+                            1.0 / 168.0
+                            - x
+                            * (
+                                1.0 / 960.0
+                                - x * (1.0 / 6480.0 - x * (1.0 / 50400.0 - x * (1.0 / 443520.0)))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    e = math.exp(-x)
+    return (2.0 - (2.0 + 2.0 * x + x * x) * e) / (x * x * x)
+
+
+def _exact_comp_k012(t: np.ndarray, T: float, beta: float) -> tuple[float, float, float]:
+    """Cancellation-free compensator sums K0, K1, K2 for small beta*(T - t_i)."""
+    k0 = 0.0
+    k1 = 0.0
+    k2 = 0.0
+    inv_b = 1.0 / beta
+    inv_b2 = inv_b * inv_b
+    inv_b3 = inv_b2 * inv_b
+    for ti in t:
+        u = float(T - ti)
+        x = beta * u
+        if x <= 0.1:
+            u2 = u * u
+            k0 += u * _phi1_scalar(x)
+            k1 += u2 * _phi2_scalar(x)
+            k2 += (u2 * u) * _phi3_scalar(x)
+        else:
+            e = math.exp(-x)
+            om = 1.0 - e
+            k0 += om * inv_b
+            k1 += (om - x * e) * inv_b2
+            k2 += (2.0 * om - (2.0 * x + x * x) * e) * inv_b3
+    return k0, k1, k2
+
+
 def univ_ll_grad_hess(
     t: np.ndarray,
     T: float,
@@ -70,27 +167,27 @@ def univ_ll_grad_hess(
     S2 = E_T * C - 2.0 * dt_T * B_dec_T + (dt_T * dt_T) * S0
 
     N_m_S0 = float(n) - S0
-    inv_b = 1.0 / beta
-    inv_b2 = inv_b * inv_b
-    inv_b3 = inv_b2 * inv_b
+    if beta * float(T - t[0]) <= 0.1 or N_m_S0 < 0.1 * float(n):
+        K0, K1, K2 = _exact_comp_k012(t, T, beta)
+    else:
+        inv_b = 1.0 / beta
+        inv_b2 = inv_b * inv_b
+        inv_b3 = inv_b2 * inv_b
+        K0 = N_m_S0 * inv_b
+        K1 = N_m_S0 * inv_b2 + S1 * inv_b
+        K2 = 2.0 * N_m_S0 * inv_b3 + 2.0 * S1 * inv_b2 - S2 * inv_b
 
-    ll = ll - mu * T - alpha * inv_b * N_m_S0
+    ll = ll - mu * T - alpha * K0
     d_mu = s_w - T
-    d_alpha = s_Aw - N_m_S0 * inv_b
-    d_beta = alpha * s_Bw + alpha * inv_b2 * N_m_S0 + alpha * inv_b * S1
+    d_alpha = s_Aw - K0
+    d_beta = alpha * s_Bw + alpha * K1
 
     h_mm = -s_w2
     h_ma = -s_Aw2
     h_mb = -alpha * s_Bw2
     h_aa = -s_A2w2
-    h_ab = s_Bw - alpha * s_ABw2 + N_m_S0 * inv_b2 + S1 * inv_b
-    h_bb = (
-        alpha * s_Cw
-        - (alpha * alpha) * s_B2w2
-        - 2.0 * alpha * inv_b3 * N_m_S0
-        - 2.0 * alpha * inv_b2 * S1
-        + alpha * inv_b * S2
-    )
+    h_ab = s_Bw - alpha * s_ABw2 + K1
+    h_bb = alpha * s_Cw - (alpha * alpha) * s_B2w2 - alpha * K2
 
     grad = np.array([d_mu, d_alpha, d_beta], dtype=np.float64)
     hess = np.array(
@@ -141,13 +238,25 @@ def univ_grid_oracle(
     E_T = np.exp(-be_v * dt_T)
     S0 = E_T * A
     S1 = E_T * B - dt_T * S0
-    N_m_S0 = float(len(t_arr)) - S0
+    N_f = float(len(t_arr))
+    N_m_S0 = N_f - S0
     inv_b = 1.0 / be_v
+    K0 = N_m_S0 * inv_b
+    K1 = N_m_S0 * (inv_b * inv_b) + S1 * inv_b
 
-    ll = ll - mu_v * T - al_v * inv_b * N_m_S0
+    # Cancellation-free small-argument refinement for any parameter set with small beta*(T - t_i)
+    u_max = float(T - t_arr[0])
+    small_mask = (be_v * u_max <= 0.1) | (N_m_S0 < 0.1 * N_f)
+    if np.any(small_mask):
+        for idx in np.flatnonzero(small_mask):
+            k0_s, k1_s, _ = _exact_comp_k012(t_arr, T, float(be_v[idx]))
+            K0[idx] = k0_s
+            K1[idx] = k1_s
+
+    ll = ll - mu_v * T - al_v * K0
     d_mu = s_w - T
-    d_alpha = s_Aw - N_m_S0 * inv_b
-    d_beta = al_v * s_Bw + al_v * inv_b * (N_m_S0 * inv_b + S1)
+    d_alpha = s_Aw - K0
+    d_beta = al_v * s_Bw + al_v * K1
     return np.vstack([ll, d_mu, d_alpha, d_beta])
 
 
@@ -246,11 +355,20 @@ def compensator_gof_oracle(
     ll_sum = math.log(mu)
     for i in range(n - 1):
         A_plus = A + 1.0
-        tau[i] = mu * dt[i] + ratio * (1.0 - E[i]) * A_plus
+        dti = float(dt[i])
+        x = beta * dti
+        if x <= 0.1:
+            tau[i] = mu * dti + alpha * (dti * _phi1_scalar(x)) * A_plus
+        else:
+            tau[i] = mu * dti + ratio * (1.0 - E[i]) * A_plus
         A = E[i] * A_plus
         ll_sum += math.log(mu + alpha * A)
     A_T = math.exp(-beta * (T - t_arr[-1])) * (A + 1.0)
-    lam_T = mu * T + ratio * (float(n) - A_T)
+    if beta * float(T - t_arr[0]) <= 0.1 or (float(n) - A_T) < 0.1 * float(n):
+        k0_t, _, _ = _exact_comp_k012(t_arr, T, beta)
+        lam_T = mu * T + alpha * k0_t
+    else:
+        lam_T = mu * T + ratio * (float(n) - A_T)
 
     m = len(tau)
     mean_tau = float(np.mean(tau))
@@ -342,15 +460,21 @@ def biv_ll_grad_oracle(
     comp = (mu0 + mu1) * T
     d_alpha = np.zeros((2, 2), dtype=np.float64)
     d_beta = np.zeros((2, 2), dtype=np.float64)
+    u_max = float(T - t_arr[0])
     for d in range(2):
         for j in range(2):
             nj_m_s0 = counts[j] - S0[d, j]
-            inv_b = 1.0 / beta_mat[d, j]
-            comp += alpha_mat[d, j] * inv_b * nj_m_s0
-            d_alpha[d, j] = s_Aw[d, j] - nj_m_s0 * inv_b
-            d_beta[d, j] = alpha_mat[d, j] * s_Bw[d, j] + alpha_mat[d, j] * inv_b * (
-                nj_m_s0 * inv_b + S1[d, j]
-            )
+            b_dj = float(beta_mat[d, j])
+            if counts[j] > 0.0 and (b_dj * u_max <= 0.1 or nj_m_s0 < 0.1 * counts[j]):
+                t_j = t_arr[m_arr < 0.5] if j == 0 else t_arr[m_arr >= 0.5]
+                k0_dj, k1_dj, _ = _exact_comp_k012(t_j, T, b_dj)
+            else:
+                inv_b = 1.0 / b_dj
+                k0_dj = nj_m_s0 * inv_b
+                k1_dj = nj_m_s0 * (inv_b * inv_b) + S1[d, j] * inv_b
+            comp += alpha_mat[d, j] * k0_dj
+            d_alpha[d, j] = s_Aw[d, j] - k0_dj
+            d_beta[d, j] = alpha_mat[d, j] * s_Bw[d, j] + alpha_mat[d, j] * k1_dj
     ll -= comp
     d_mu = s_w - T
 

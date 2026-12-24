@@ -74,11 +74,13 @@ def generate_benchmark_chart(data: dict) -> pathlib.Path:
         color="#F9FAFB",
         y=0.962,
     )
+    btc_daily_m = data["dataset"]["upstream_sources"]["BTCUSDT"]["total_daily_raw_trades"] / 1e6
+    eth_daily_m = data["dataset"]["upstream_sources"]["ETHUSDT"]["total_daily_raw_trades"] / 1e6
     fig.text(
         0.5,
         0.922,
-        f"Live Binance Spot Trades ({trade_date} UTC: BTCUSDT 4.38M & ETHUSDT 2.44M fills)  •  "
-        f"Raw Mach-O {rec['bytes']:,} B ({rec['neon_simd_count']} NEON ops, zero libc/libm)  •  "
+        f"Live Binance Spot Trades ({trade_date} UTC: BTCUSDT {btc_daily_m:.2f}M & ETHUSDT {eth_daily_m:.2f}M fills)  •  "
+        f"Raw Mach-O {rec['bytes']:,} B ({rec['neon_simd_count']} NEON ops, zero imported symbols)  •  "
         f"exp_2d/ln_2d max {max(ulp['exp_2d_normal_max_ulp'], ulp['ln_2d_normal_max_ulp'])} ULP",
         ha="center",
         fontsize=9.5,
@@ -112,7 +114,7 @@ def generate_benchmark_chart(data: dict) -> pathlib.Path:
     ax.set_xlabel("Median Compute Time (ms, log scale; p10–p90 whiskers)", fontsize=9.2)
     n_evals_m = b["mode0_grid_64x64_n4096"]["total_event_param_evals"] / 1e6
     ax.set_title(
-        f"64×64 Profile LL+Grad Surface ({n_evals_m:.2f}M Event-Param Evals)",
+        f"64×64 Conditional LL+Grad Slice ({n_evals_m:.2f}M Event-Param Evals)",
         fontsize=10.8,
         fontweight="bold",
         pad=9,
@@ -154,8 +156,8 @@ def generate_benchmark_chart(data: dict) -> pathlib.Path:
     ax.set_xlabel("Branching Ratio  n = α / β", fontsize=9.2)
     ax.set_ylabel("Exponential Decay Rate  β (s⁻¹, log scale)", fontsize=9.2)
     ax.set_title(
-        f"BTCUSDT 64×64 Profile LL Surface (Δℓ vs Peak, μ={surf['mu_fixed']:.2f}/s)",
-        fontsize=10.8,
+        f"BTCUSDT 64×64 Conditional LL Slice (Δℓ vs Peak, fixed μ={surf['mu_fixed']:.2f}/s)",
+        fontsize=10.6,
         fontweight="bold",
         pad=9,
     )
@@ -166,8 +168,9 @@ def generate_benchmark_chart(data: dict) -> pathlib.Path:
 
     # --- Panel 3: Tied-Timestamp Inflation & Cross-Asset / Bivariate Endogeneity ---
     ax = axes[1, 0]
+    raw_tie_pct = 100.0 * btc_raw["tied_fraction"]
     cat_labels = [
-        "BTC US Open\nRaw (87.8% ties)",
+        f"BTC US Open\nRaw ({raw_tie_pct:.1f}% ties,\nβ=e²⁵ cap)",
         "BTC US Open\nJitter (<1 μs)",
         "BTC US Open\nBurst-Agg",
         "BTC Asia\nBurst-Agg",
@@ -183,12 +186,12 @@ def generate_benchmark_chart(data: dict) -> pathlib.Path:
         biv["spectral_radius_rho"],
     ]
     cat_errs = [
-        0.0,
+        btc_raw["unconstrained"]["se_n"],
         btc_jit["unconstrained"]["se_n"],
         btc_agg["unconstrained"]["se_n"],
         btc_asia["unconstrained"]["se_n"],
         eth_agg["unconstrained"]["se_n"],
-        0.0,
+        biv["se_spectral_radius_rho"],
     ]
     cat_cols = [rose, amber, cyan, "#60A5FA", emerald, violet]
     x_pos = np.arange(len(cat_labels))
@@ -196,16 +199,16 @@ def generate_benchmark_chart(data: dict) -> pathlib.Path:
     ax.errorbar(x_pos, cat_vals, yerr=[1.96 * e for e in cat_errs], fmt="none", ecolor="#F9FAFB", elinewidth=1.4, capsize=3)
     ax.axhline(1.0, color=rose, linestyle="--", linewidth=1.2, alpha=0.85, label="Stationarity Boundary (n = 1.0)")
     ax.set_xticks(x_pos)
-    ax.set_xticklabels(cat_labels, fontsize=7.9)
+    ax.set_xticklabels(cat_labels, fontsize=7.6)
     ax.set_ylabel("Branching Ratio  n = α/β  or  ρ(G)", fontsize=9.2)
     ax.set_ylim(0.0, 1.14)
     ax.set_title("Tied-Timestamp Inflation vs Burst-Aggregated Endogeneity (±95% CI)", fontsize=10.6, fontweight="bold", pad=9)
     ax.grid(axis="y", color=grid_c, linestyle="--", alpha=0.7)
-    for i, v in enumerate(cat_vals):
-        ax.text(i, v + 0.028, f"{v:.3f}", ha="center", va="bottom", fontsize=8.3, color=fg, fontweight="bold")
+    for i, (v, e) in enumerate(zip(cat_vals, cat_errs, strict=True)):
+        ax.text(i, v + 1.96 * e + 0.025, f"{v:.3f}", ha="center", va="bottom", fontsize=8.3, color=fg, fontweight="bold")
     ax.legend(loc="lower right", frameon=True, facecolor=panel, edgecolor="#374151", fontsize=8.0)
 
-    # --- Panel 4: 24-Hour Intraday Diurnal Rolling-Window Branching Ratio & Event Rate ---
+    # --- Panel 4: 24-Hour Intraday Diurnal Hourly 5-Min Branching Ratio & Event Rate ---
     ax = axes[1, 1]
     r24 = emp["rolling_24h_btcusdt_5min"]
     hrs = [x["hour_utc"] for x in r24]
@@ -215,14 +218,14 @@ def generate_benchmark_chart(data: dict) -> pathlib.Path:
 
     ax.fill_between(hrs, [n - e for n, e in zip(ns, se_ns, strict=True)], [n + e for n, e in zip(ns, se_ns, strict=True)], color=cyan, alpha=0.22)
     ax.plot(hrs, ns, color=cyan, linewidth=2.2, marker="o", markersize=4.0, label="Branching Ratio n(h) ± 95% CI")
-    ax.axvspan(13.5, 16.5, color=amber, alpha=0.09, label="US Equity Open Overlap")
-    ax.set_xlabel(f"UTC Hour ({trade_date}, Contiguous 5-Min Burst-Aggregated Slices)", fontsize=9.0)
+    ax.axvspan(13.75, 15.25, color=amber, alpha=0.11, label="14:00 & 15:00 :00–:05 Slices (Bracket US Open)")
+    ax.set_xlabel(f"UTC Hour ({trade_date}, Hourly :00–:05 5-Min Burst-Agg Slices; 2 of 24 h Sampled)", fontsize=8.7)
     ax.set_ylabel("Branching Ratio  n = α / β", fontsize=9.2, color=cyan)
     ax.set_xlim(-0.5, 23.5)
     ax.set_xticks(range(0, 24, 3))
     ax.set_xticklabels([f"{h:02d}:00" for h in range(0, 24, 3)], fontsize=8.5)
     ax.set_ylim(max(0.0, min(ns) - 0.12), min(1.0, max(ns) + 0.14))
-    ax.set_title("24-Hour Intraday Diurnal Branching Ratio & Order-Flow Rate", fontsize=10.8, fontweight="bold", pad=9)
+    ax.set_title("24-Hour Intraday Diurnal Branching Ratio & Rate (Hourly 5-Min Samples)", fontsize=10.4, fontweight="bold", pad=9)
     ax.grid(color=grid_c, linestyle="--", alpha=0.7)
 
     ax2 = ax.twinx()
@@ -315,17 +318,18 @@ def generate_header_banner(data: dict) -> pathlib.Path:
         0.65,
         3.52,
         "Raw AArch64+NEON Mach-O kernel for O(N) Ogata Hawkes MLE,\n"
-        "2D profile likelihood surfaces, time-rescaling KS diagnostics,\n"
+        "2D conditional likelihood surfaces, time-rescaling KS diagnostics,\n"
         "and bivariate buy/sell order-flow cross-excitation.",
         fontsize=12.4,
         color="#CBD5E1",
         linespacing=1.42,
     )
 
-    # 3 clean KPI pills
+    # 3 clean KPI pills (dynamically computed from receipts)
+    ratio_lbl = "vs 4-wide NEON-C" if simd_speedup >= 1.0 else "vs 4-wide NEON-C"
     kpis = [
-        (f"{rec['bytes']:,} B", "Zero-libc Mach-O"),
-        (f"{simd_speedup:.2f}×", "vs clang -O3 NEON-C"),
+        (f"{rec['bytes']:,} B", "Zero-Import Mach-O"),
+        (f"{simd_speedup:.2f}×", ratio_lbl),
         (f"{rec['neon_simd_count']}", "NEON .2d/.16b Ops"),
     ]
     for idx, (val, lbl) in enumerate(kpis):

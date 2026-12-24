@@ -184,12 +184,19 @@ def fit_stream_diagnostics(
     mu0_grid: np.ndarray,
     al0_grid: np.ndarray,
     be0_grid: np.ndarray,
+    marks: np.ndarray | None = None,
 ) -> dict:
-    """Fit both unconstrained & stationary multi-start MLE + exact compensator GOF via dist/hawkes_arm64."""
+    """Fit both unconstrained & stationary multi-start MLE + exact compensator GOF via dist/hawkes_arm64.
+
+    Fails closed if zero starts converge (never treats unconverged clamp artifacts as MLEs).
+    """
     p_u = pack_univ_grid_input(t, T, mu0_grid, al0_grid, be0_grid, mode=MODE_UNIV_MLE, max_iter=96, flags=0)
     r_u = run_binary(ARM_BIN, p_u)
     mu_m = r_u.as_matrix(10)
-    best_u = int(np.argmax(mu_m[3]))
+    conv_u = np.flatnonzero(mu_m[9] < 1000.0)
+    if len(conv_u) == 0 or r_u.status_flags == 0:
+        raise RuntimeError(f"FAIL-CLOSED: unconstrained MLE failed to converge on 0/{len(mu0_grid)} starts for {label}")
+    best_u = int(conv_u[int(np.argmax(mu_m[3, conv_u]))])
 
     p_s = pack_univ_grid_input(
         t, T, mu0_grid, np.minimum(al0_grid, 0.9 * be0_grid), be0_grid,
@@ -197,14 +204,30 @@ def fit_stream_diagnostics(
     )
     r_s = run_binary(ARM_BIN, p_s)
     ms_m = r_s.as_matrix(10)
-    best_s = int(np.argmax(ms_m[3]))
+    conv_s = np.flatnonzero(ms_m[9] < 1000.0)
+    if len(conv_s) == 0 or r_s.status_flags == 0:
+        raise RuntimeError(f"FAIL-CLOSED: stationary MLE failed to converge on 0/{len(mu0_grid)} starts for {label}")
+    best_s = int(conv_s[int(np.argmax(ms_m[3, conv_s]))])
 
-    # Use best stationary optimum for Ogata compensator GOF (also run unconstrained if different)
     mu_h, al_h, be_h = float(mu_m[0, best_u]), float(mu_m[1, best_u]), float(mu_m[2, best_u])
     gof_arm = run_binary(ARM_BIN, pack_compensator_input(t, T, mu_h, al_h, be_h))
     gof_py = compensator_gof_oracle(t, T, mu_h, al_h, be_h)
 
     dt = np.diff(t)
+    opp_ts = 0
+    if marks is not None and len(t) > 1:
+        change = np.empty(len(t), dtype=bool)
+        change[0] = True
+        change[1:] = t[1:] != t[:-1]
+        starts = np.flatnonzero(change)
+        for idx in range(len(starts)):
+            s0 = int(starts[idx])
+            s1 = int(starts[idx + 1]) if idx + 1 < len(starts) else len(t)
+            if s1 - s0 > 1:
+                ms = marks[s0:s1]
+                if np.any(ms == 0.0) and np.any(ms == 1.0):
+                    opp_ts += 1
+
     return {
         "label": label,
         "n_events": int(len(t)),
@@ -212,7 +235,9 @@ def fit_stream_diagnostics(
         "event_rate_per_sec": float(len(t) / T),
         "tied_intervals": int(np.sum(dt == 0.0)),
         "tied_fraction": float(np.mean(dt == 0.0)),
+        "opposing_aggressor_timestamps": int(opp_ts),
         "unconstrained": {
+            "converged": True,
             "mu": mu_h,
             "alpha": al_h,
             "beta": be_h,
@@ -223,10 +248,13 @@ def fit_stream_diagnostics(
             "se_beta": float(mu_m[7, best_u]),
             "se_n": float(mu_m[8, best_u]),
             "half_life_ms": float(1000.0 * math.log(2.0) / be_h),
+            "hit_beta_upper_bound": bool(abs(math.log(be_h) - 25.0) < 1e-6),
+            "best_start_iters": int(round(float(mu_m[9, best_u]))),
             "n_starts_converged": int(r_u.status_flags),
             "n_starts_total": int(len(mu0_grid)),
         },
         "stationary": {
+            "converged": True,
             "mu": float(ms_m[0, best_s]),
             "alpha": float(ms_m[1, best_s]),
             "beta": float(ms_m[2, best_s]),
@@ -237,6 +265,8 @@ def fit_stream_diagnostics(
             "se_beta": float(ms_m[7, best_s]),
             "se_n": float(ms_m[8, best_s]),
             "half_life_ms": float(1000.0 * math.log(2.0) / float(ms_m[2, best_s])),
+            "hit_beta_upper_bound": bool(abs(math.log(float(ms_m[2, best_s])) - 25.0) < 1e-6),
+            "best_start_iters": int(round(float(ms_m[9, best_s]))),
             "n_starts_converged": int(r_s.status_flags),
             "n_starts_total": int(len(mu0_grid)),
         },
@@ -244,6 +274,7 @@ def fit_stream_diagnostics(
             "ks_stat_arm64": float(gof_arm.data[0]),
             "ks_stat_scipy": float(gof_py["ks_stat"]),
             "ks_pvalue": float(gof_py["ks_pvalue"]),
+            "ks_pvalue_note": "Uncorrected asymptotic one-sample Exp(1) KS p-value (does not adjust for in-sample parameter estimation)",
             "ks_abs_diff": float(abs(gof_arm.data[0] - gof_py["ks_stat"])),
             "mean_tau": float(gof_arm.data[1]),
             "var_tau": float(gof_arm.data[2]),
@@ -258,50 +289,184 @@ def fit_stream_diagnostics(
 
 
 def fit_bivariate_btc(t: np.ndarray, marks: np.ndarray, T: float) -> dict:
-    """Fit 10-parameter bivariate 2x2 buyer/seller Hawkes via SciPy L-BFGS-B calling dist/hawkes_arm64 Mode 3."""
+    """Multi-start bivariate 2x2 Hawkes MLE via dist/hawkes_arm64 Mode 3 + damped Newton polish & Hessian SEs.
+
+    Fails closed unless converged to near-zero gradient (max |grad_theta| < 1e-6) with SPD observed information.
+    """
     with tempfile.TemporaryDirectory() as td:
         in_p = pathlib.Path(td) / "biv_in.bin"
         out_p = pathlib.Path(td) / "biv_out.bin"
 
-        def _obj(theta: np.ndarray) -> tuple[float, np.ndarray]:
-            p = np.exp(theta)
-            payload = pack_biv_input(t, marks, T, p.reshape((10, 1)))
-            in_p.write_bytes(payload)
-            res = _run_bin_file(ARM_BIN, in_p, out_p)
-            ll = float(res.data[0])
-            grad_p = res.data[2:12]
-            return -ll, -(p * grad_p)
+        def _eval_batch(theta_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            p_mat = np.exp(theta_mat)  # shape (10, M)
+            in_p.write_bytes(pack_biv_input(t, marks, T, p_mat))
+            res = _run_bin_file(ARM_BIN, in_p, out_p).as_matrix(12)
+            lls = res[0]
+            grads_th = p_mat * res[2:12]
+            return lls, grads_th
 
-        th0 = np.log(np.array([4.0, 4.0, 80.0, 20.0, 20.0, 80.0, 250.0, 200.0, 200.0, 250.0]))
+        def _obj(theta: np.ndarray) -> tuple[float, np.ndarray]:
+            lls, gths = _eval_batch(theta.reshape((10, 1)))
+            return -float(lls[0]), -gths[:, 0]
+
+        starts = [
+            np.log(np.array([4.0, 4.0, 80.0, 20.0, 20.0, 80.0, 250.0, 200.0, 200.0, 250.0])),
+            np.log(np.array([2.5, 5.0, 150.0, 5.0, 5.0, 200.0, 350.0, 150.0, 150.0, 450.0])),
+            np.log(np.array([6.0, 3.0, 300.0, 10.0, 10.0, 300.0, 600.0, 300.0, 300.0, 600.0])),
+        ]
         bounds = [(-15.0, 15.0)] * 10
-        res = optimize.minimize(
-            _obj, th0, method="L-BFGS-B", jac=True, bounds=bounds,
-            options={"ftol": 1e-13, "gtol": 1e-7, "maxiter": 120},
-        )
-        p_hat = np.exp(res.x)
+        start_results = []
+        for th0 in starts:
+            res = optimize.minimize(
+                _obj, th0, method="L-BFGS-B", jac=True, bounds=bounds,
+                options={"ftol": 1e-12, "gtol": 1e-6, "maxiter": 200},
+            )
+            start_results.append((float(-res.fun), res.x.copy(), int(res.nit)))
+
+        # Pick best L-BFGS-B start and polish with exact-gradient + central-FD Hessian damped Newton
+        start_results.sort(key=lambda item: item[0], reverse=True)
+        best_ll_lbfgs, th, total_nit = start_results[0]
+        start_lls = [x[0] for x in start_results]
+
+        # Batch central-difference Hessian of analytical grad_theta (20 evaluations in 1 Mode 3 call!)
+        def _hess_theta(theta_vec: np.ndarray, h_step: float = 1e-5) -> np.ndarray:
+            cols = []
+            for j in range(10):
+                tp = theta_vec.copy()
+                tm = theta_vec.copy()
+                tp[j] += h_step
+                tm[j] -= h_step
+                cols.append(tp)
+                cols.append(tm)
+            _, gths = _eval_batch(np.column_stack(cols))
+            H = np.zeros((10, 10), dtype=np.float64)
+            for j in range(10):
+                H[:, j] = (gths[:, 2 * j] - gths[:, 2 * j + 1]) / (2.0 * h_step)
+            return 0.5 * (H + H.T)
+
+        lls_cur, gths_cur = _eval_batch(th.reshape((10, 1)))
+        ll_cur = float(lls_cur[0])
+        g_cur = gths_cur[:, 0]
+        damp = 1e-6
+        newton_iters = 0
+        for _ in range(25):
+            if float(np.max(np.abs(g_cur))) < 1e-8:
+                break
+            H = _hess_theta(th)
+            solved = False
+            while damp <= 1e8:
+                try:
+                    step = np.linalg.solve(-H + damp * np.eye(10), g_cur)
+                    solved = True
+                    break
+                except np.linalg.LinAlgError:
+                    damp *= 10.0
+            if not solved:
+                break
+            smax = float(np.max(np.abs(step)))
+            if smax > 1.0:
+                step = step * (1.0 / smax)
+            th_c = np.clip(th + step, -15.0, 15.0)
+            lls_c, gths_c = _eval_batch(th_c.reshape((10, 1)))
+            ll_c = float(lls_c[0])
+            if math.isfinite(ll_c) and ll_c >= ll_cur:
+                th = th_c
+                ll_cur = ll_c
+                g_cur = gths_c[:, 0]
+                damp = max(damp * 0.25, 1e-10)
+                newton_iters += 1
+                if float(np.max(np.abs(step))) < 1e-10:
+                    break
+            else:
+                damp *= 10.0
+
+        max_abs_grad = float(np.max(np.abs(g_cur)))
+        H_final = _hess_theta(th)
+        info_th = -H_final
+        eigvals = np.linalg.eigvalsh(info_th)
+        if max_abs_grad > 1e-5 or float(np.min(eigvals)) <= 0.0:
+            raise RuntimeError(
+                f"FAIL-CLOSED: bivariate MLE did not converge cleanly! "
+                f"max|grad_theta|={max_abs_grad:.3e}, min_eig(-H)={float(np.min(eigvals)):.3e}"
+            )
+        cov_th = np.linalg.inv(info_th)
+
+        p_hat = np.exp(th)
         arm_final = run_binary(ARM_BIN, pack_biv_input(t, marks, T, p_hat.reshape((10, 1))))
         py_final = biv_ll_grad_oracle(t, marks, T, p_hat)
         mu0, mu1, a00, a01, a10, a11, b00, b01, b10, b11 = [float(x) for x in p_hat]
         g00, g01, g10, g11 = a00 / b00, a01 / b01, a10 / b10, a11 / b11
+
+        # Delta-method SEs from cov_theta (log-parameter space):
+        # For g_k = exp(th_{2+k} - th_{6+k}), d(g_k)/d(th) has +g_k at 2+k and -g_k at 6+k.
+        def _delta_se(grad_fn) -> float:
+            # Numerical Jacobian in theta space (exact to ~1e-11)
+            eps = 1e-7
+            jac = np.zeros(10, dtype=np.float64)
+            for j in range(10):
+                tp = th.copy()
+                tm = th.copy()
+                tp[j] += eps
+                tm[j] -= eps
+                jac[j] = (grad_fn(tp) - grad_fn(tm)) / (2.0 * eps)
+            var = float(jac @ cov_th @ jac)
+            return math.sqrt(max(0.0, var))
+
+        def _rho_from_th(tv: np.ndarray) -> float:
+            pp = np.exp(tv)
+            gg00, gg01, gg10, gg11 = pp[2] / pp[6], pp[3] / pp[7], pp[4] / pp[8], pp[5] / pp[9]
+            disc = (gg00 - gg11) ** 2 + 4.0 * gg01 * gg10
+            return 0.5 * ((gg00 + gg11) + math.sqrt(max(0.0, disc)))
+
+        def _ratio_from_th(tv: np.ndarray) -> float:
+            pp = np.exp(tv)
+            gg00, gg01, gg10, gg11 = pp[2] / pp[6], pp[3] / pp[7], pp[4] / pp[8], pp[5] / pp[9]
+            return (gg00 + gg11) / (gg01 + gg10)
+
+        se_mu0 = math.sqrt(max(0.0, float(cov_th[0, 0]))) * mu0
+        se_mu1 = math.sqrt(max(0.0, float(cov_th[1, 1]))) * mu1
+        se_g = [
+            [
+                _delta_se(lambda tv: math.exp(tv[2] - tv[6])),
+                _delta_se(lambda tv: math.exp(tv[3] - tv[7])),
+            ],
+            [
+                _delta_se(lambda tv: math.exp(tv[4] - tv[8])),
+                _delta_se(lambda tv: math.exp(tv[5] - tv[9])),
+            ],
+        ]
+        se_rho = _delta_se(_rho_from_th)
+        se_ratio = _delta_se(_ratio_from_th)
+
         return {
             "n_events": int(len(t)),
             "n_buy_agg": int(np.sum(marks == 0.0)),
             "n_sell_agg": int(np.sum(marks == 1.0)),
             "T_sec": float(T),
-            "converged": bool(res.success),
-            "nit": int(res.nit),
+            "converged": True,
+            "n_starts_total": len(starts),
+            "start_ll_spread": float(max(start_lls) - min(start_lls)),
+            "lbfgs_nit": int(total_nit),
+            "newton_polish_iters": int(newton_iters),
+            "max_abs_grad_theta": max_abs_grad,
+            "min_info_eigenvalue": float(np.min(eigvals)),
             "ll_arm64": float(arm_final.data[0]),
             "ll_oracle": float(py_final[0]),
             "ll_rel_err": float(abs(arm_final.data[0] - py_final[0]) / max(abs(py_final[0]), 1.0)),
             "spectral_radius_rho": float(arm_final.data[1]),
+            "se_spectral_radius_rho": se_rho,
             "mu_buy": mu0,
+            "se_mu_buy": se_mu0,
             "mu_sell": mu1,
+            "se_mu_sell": se_mu1,
             "alpha_matrix": [[a00, a01], [a10, a11]],
             "beta_matrix": [[b00, b01], [b10, b11]],
             "branching_matrix_G": [[g00, g01], [g10, g11]],
+            "se_branching_matrix_G": se_g,
             "self_excitation_mean": float(0.5 * (g00 + g11)),
             "cross_excitation_mean": float(0.5 * (g01 + g10)),
             "self_to_cross_ratio": float((g00 + g11) / max(g01 + g10, 1e-12)),
+            "se_self_to_cross_ratio": se_ratio,
         }
 
 
@@ -418,14 +583,14 @@ def run_interleaved_benchmarks(t_agg: np.ndarray, m_agg: np.ndarray, T_agg: floa
         t0 = time.perf_counter_ns()
         univ_mle_scipy(t_agg, T_agg, float(mu0_b[idx]), float(al0_b[idx]), float(be0_b[idx]), stationary=True)
         py_mle_1.append((time.perf_counter_ns() - t0) / 1e6)
-    # Exact estimated 16-start Python/SciPy time = mean(2 starts) * 16
     b_mle["python_scipy_16starts_extrapolated"] = {
+        "is_extrapolation": True,
         "n_measured_starts": 2,
+        "measured_starts_ms": [round(float(x), 4) for x in py_mle_1],
         "mean_per_start_ms": float(np.mean(py_mle_1)),
-        "median_ms": float(np.mean(py_mle_1) * n_starts),
-        "p10_ms": float(min(py_mle_1) * n_starts),
-        "p90_ms": float(max(py_mle_1) * n_starts),
-        "note": "Measured 2 full SciPy L-BFGS-B starts on N=28,271 ticks and multiplied by 16 starts",
+        "extrapolation_factor": n_starts,
+        "extrapolated_ms": float(np.mean(py_mle_1) * n_starts),
+        "note": "Extrapolation: measured 2 full SciPy L-BFGS-B starts on N=28,271 ticks and multiplied by 16 (no synthetic percentiles)",
     }
 
     print("[bench] Benchmarking Mode 2: Exact Ogata Compensator + KS GOF on ALL 28,271 BTCUSDT ticks...")
@@ -443,14 +608,15 @@ def run_interleaved_benchmarks(t_agg: np.ndarray, m_agg: np.ndarray, T_agg: floa
     biv_ll_grad_oracle(t_agg, m_agg, T_agg, biv_p[:, 0])
     py_biv_1 = (time.perf_counter_ns() - t0) / 1e6
     b_biv["python_oracle_16mats_extrapolated"] = {
+        "is_extrapolation": True,
         "n_measured_mats": 1,
         "single_mat_ms": float(py_biv_1),
-        "median_ms": float(py_biv_1 * 16.0),
-        "p10_ms": float(py_biv_1 * 16.0),
-        "p90_ms": float(py_biv_1 * 16.0),
+        "extrapolation_factor": 16,
+        "extrapolated_ms": float(py_biv_1 * 16.0),
+        "note": "Extrapolation: measured 1 matrix on N=28,271 ticks and multiplied by 16 (no synthetic percentiles)",
     }
 
-    # Build 64x64 profile surface payload (downsampled 32x32 or full 64x64 ll matrix for plotting)
+    # Build 64x64 conditional log-likelihood slice (mu fixed at full-stream MLE, not profiled)
     ll_surface = grid_arm_mat[0].reshape((grid_side, grid_side))
     best_idx = int(np.argmax(grid_arm_mat[0]))
     bi, ni = divmod(best_idx, grid_side)
@@ -485,6 +651,7 @@ def run_interleaved_benchmarks(t_agg: np.ndarray, m_agg: np.ndarray, T_agg: floa
             "timings": b_biv,
         },
         "profile_surface_64x64": {
+            "surface_type": "2D conditional log-likelihood slice with mu fixed at full-stream MLE (not profiled over mu)",
             "n_events": n_ev_grid,
             "mu_fixed": float(mle_best["mu"]),
             "beta_axis": [round(float(x), 4) for x in be_axis],
@@ -498,7 +665,7 @@ def run_interleaved_benchmarks(t_agg: np.ndarray, m_agg: np.ndarray, T_agg: floa
 
 
 def run_24h_rolling_trajectory() -> list[dict]:
-    """Run 24 rolling-window multi-start MLEs + compensator KS across all 24 UTC hours of 2026-12-23."""
+    """Run 24 hourly 5-minute (:00-:05 UTC) multi-start MLEs + compensator KS across 2026-12-23."""
     manifest = json.loads((ROOT / "data" / "manifest.json").read_text())
     slices_meta = manifest["pinned_files"]["btcusdt_24h_5min_slices.bin"]["slices"]
     raw = (STREAMS_DIR / "btcusdt_24h_5min_slices.bin").read_bytes()
@@ -514,16 +681,21 @@ def run_24h_rolling_trajectory() -> list[dict]:
     for sm in slices_meta:
         off, cnt, T_s = sm["offset"], sm["count"], sm["T_sec"]
         t_s = all_t[off : off + cnt]
-        r_m = run_binary(
+        res_m = run_binary(
             ARM_BIN,
             pack_univ_grid_input(t_s, T_s, mu0, al0, be0, mode=MODE_UNIV_MLE, max_iter=64, flags=FLAG_STATIONARY),
-        ).as_matrix(10)
-        bi = int(np.argmax(r_m[3]))
+        )
+        r_m = res_m.as_matrix(10)
+        conv_idx = np.flatnonzero(r_m[9] < 1000.0)
+        if len(conv_idx) == 0:
+            raise RuntimeError(f"FAIL-CLOSED: hourly slice {sm['hour_utc']} failed to converge on all starts")
+        bi = int(conv_idx[int(np.argmax(r_m[3, conv_idx]))])
         mu_h, al_h, be_h = float(r_m[0, bi]), float(r_m[1, bi]), float(r_m[2, bi])
         gof = run_binary(ARM_BIN, pack_compensator_input(t_s, T_s, mu_h, al_h, be_h)).data
         hourly_rows.append(
             {
                 "hour_utc": int(sm["hour_utc"]),
+                "window_utc": f"{int(sm['hour_utc']):02d}:00-{int(sm['hour_utc']):02d}:05",
                 "n_events": int(cnt),
                 "T_sec": float(T_s),
                 "rate_per_sec": float(cnt / T_s),
@@ -536,6 +708,7 @@ def run_24h_rolling_trajectory() -> list[dict]:
                 "ks_stat": float(gof[0]),
                 "dispersion_ratio": float(gof[3]),
                 "lag1_autocorr": float(gof[4]),
+                "n_starts_converged": int(res_m.status_flags),
             }
         )
     return hourly_rows
@@ -552,25 +725,45 @@ def main() -> int:
 
     print("[bench] 2/5 Running tied-timestamp sensitivity & cross-asset/session microstructure MLEs...")
     t_btc_agg, m_btc_agg, T_btc_agg, _ = read_stream_bin(STREAMS_DIR / "btcusdt_us_open_agg.bin")
-    t_btc_raw, _, T_btc_raw, _ = read_stream_bin(STREAMS_DIR / "btcusdt_us_open_raw.bin")
+    t_btc_raw, m_btc_raw, T_btc_raw, _ = read_stream_bin(STREAMS_DIR / "btcusdt_us_open_raw.bin")
     t_btc_jit, _, T_btc_jit, _ = read_stream_bin(STREAMS_DIR / "btcusdt_us_open_jitter.bin")
     t_btc_asia, _, T_btc_asia, _ = read_stream_bin(STREAMS_DIR / "btcusdt_asia_agg.bin")
     t_eth_agg, _, T_eth_agg, _ = read_stream_bin(STREAMS_DIR / "ethusdt_us_open_agg.bin")
+    t_eth_raw, m_eth_raw, _, _ = read_stream_bin(STREAMS_DIR / "ethusdt_us_open_raw.bin")
+
+    # Count opposing-aggressor timestamps on ETH raw for primary-source receipt
+    eth_change = np.empty(len(t_eth_raw), dtype=bool)
+    eth_change[0] = True
+    eth_change[1:] = t_eth_raw[1:] != t_eth_raw[:-1]
+    eth_starts = np.flatnonzero(eth_change)
+    eth_opp_ts = 0
+    for idx in range(len(eth_starts)):
+        s0 = int(eth_starts[idx])
+        s1 = int(eth_starts[idx + 1]) if idx + 1 < len(eth_starts) else len(t_eth_raw)
+        if s1 - s0 > 1:
+            ms = m_eth_raw[s0:s1]
+            if np.any(ms == 0.0) and np.any(ms == 1.0):
+                eth_opp_ts += 1
 
     mu0_s = np.array([3.0, 10.0, 25.0, 6.0])
     be0_s = np.array([50.0, 250.0, 1000.0, 400.0])
     al0_s = np.array([25.0, 150.0, 600.0, 200.0])
 
-    # Raw & jittered streams have huge beta (~1e5-1e6) due to microsecond sweeps; give wide multi-starts!
+    # Raw & jittered streams have huge beta (~1e5-1e10) due to microsecond sweeps; give wide multi-starts!
     mu0_raw = np.array([5.0, 15.0, 50.0, 10.0])
     be0_raw = np.array([500.0, 5000.0, 50000.0, 200000.0])
     al0_raw = np.array([400.0, 4000.0, 40000.0, 160000.0])
 
     fit_btc_agg = fit_stream_diagnostics("BTCUSDT US Open (14:30-15:00 UTC, Burst-Aggregated)", t_btc_agg, T_btc_agg, mu0_s, al0_s, be0_s)
-    fit_btc_raw = fit_stream_diagnostics("BTCUSDT US Open (14:30-15:00 UTC, Raw Microsecond Fills)", t_btc_raw, T_btc_raw, mu0_raw, al0_raw, be0_raw)
+    fit_btc_raw = fit_stream_diagnostics("BTCUSDT US Open (14:30-15:00 UTC, Raw Microsecond Fills)", t_btc_raw, T_btc_raw, mu0_raw, al0_raw, be0_raw, marks=m_btc_raw)
     fit_btc_jit = fit_stream_diagnostics("BTCUSDT US Open (14:30-15:00 UTC, Sub-us Jittered Fills)", t_btc_jit, T_btc_jit, mu0_raw, al0_raw, be0_raw)
     fit_btc_asia = fit_stream_diagnostics("BTCUSDT Quiet Asia (02:30-03:00 UTC, Burst-Aggregated)", t_btc_asia, T_btc_asia, mu0_s, al0_s, be0_s)
     fit_eth_agg = fit_stream_diagnostics("ETHUSDT US Open (14:30-15:00 UTC, Burst-Aggregated)", t_eth_agg, T_eth_agg, mu0_s, al0_s, be0_s)
+    fit_eth_agg["raw_opposing_aggressor_timestamps"] = int(eth_opp_ts)
+
+    eth_btc_diff = fit_eth_agg["unconstrained"]["branching_ratio"] - fit_btc_agg["unconstrained"]["branching_ratio"]
+    eth_btc_z = eth_btc_diff / math.hypot(fit_eth_agg["unconstrained"]["se_n"], fit_btc_agg["unconstrained"]["se_n"])
+    print(f"  ETH-BTC branching diff = +{eth_btc_diff:.4f} ({eth_btc_z:.2f} sigma under independence)")
 
     print(
         f"  BTCUSDT US Open Burst-Agg: n={fit_btc_agg['unconstrained']['branching_ratio']:.4f} "
@@ -656,8 +849,20 @@ def main() -> int:
             "btcusdt_us_open_jitter": fit_btc_jit,
             "btcusdt_asia_agg": fit_btc_asia,
             "ethusdt_us_open_agg": fit_eth_agg,
+            "eth_vs_btc_us_open": {
+                "branching_ratio_diff": float(eth_btc_diff),
+                "z_score_independence": float(eth_btc_z),
+            },
             "bivariate_btcusdt_us_open_agg": biv_btc,
             "rolling_24h_btcusdt_5min": rolling_24h,
+            "rolling_24h_summary": {
+                "sampling_note": "24 hourly 5-minute UTC slices (:00-:05 of each UTC hour, separated by 55-minute gaps; 2 of 24 hours sampled)",
+                "median_branching_ratio": float(np.median([x["branching_ratio"] for x in rolling_24h])),
+                "min_branching_ratio": float(min(x["branching_ratio"] for x in rolling_24h)),
+                "max_branching_ratio": float(max(x["branching_ratio"] for x in rolling_24h)),
+                "min_rate_per_sec": float(min(x["rate_per_sec"] for x in rolling_24h)),
+                "max_rate_per_sec": float(max(x["rate_per_sec"] for x in rolling_24h)),
+            },
         },
     }
     OUT_JSON.write_text(json.dumps(results, indent=2) + "\n")
@@ -676,10 +881,11 @@ def main() -> int:
         s_ms = tmap["c_neon_simd"]["median_ms"]
         c_ms = tmap["c_scalar"]["median_ms"]
         py_k = [k for k in tmap if k.startswith("python")][0]
-        p_ms = tmap[py_k]["median_ms"]
+        p_ms = tmap[py_k].get("median_ms", tmap[py_k].get("extrapolated_ms"))
+        p_tag = "extrap" if tmap[py_k].get("is_extrapolation") else "median"
         print(
             f"  {name:32s}: ARM64={a_ms:7.3f} ms | NEON-C={s_ms:7.3f} ms ({s_ms/a_ms:4.2f}x) "
-            f"| Scalar-C={c_ms:7.3f} ms ({c_ms/a_ms:4.2f}x) | Python={p_ms:9.2f} ms ({p_ms/a_ms:6.1f}x)"
+            f"| Scalar-C={c_ms:7.3f} ms ({c_ms/a_ms:4.2f}x) | Python({p_tag})={p_ms:9.2f} ms ({p_ms/a_ms:6.1f}x)"
         )
     return 0
 

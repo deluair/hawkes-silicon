@@ -4,19 +4,21 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-echo "[verify 1/8] Checking zero .github/workflows and repo hygiene..."
+echo "[verify 1/8] Checking zero .github/workflows and full tracked-repo hygiene..."
 if [ -d ".github/workflows" ]; then
     echo "FAIL: .github/workflows directory must not exist" >&2
     exit 1
 fi
-if grep -rnE --exclude="verify.sh" --exclude-dir="__pycache__" --binary-files=without-match "deluairbb@|gmail\.com|/Users/|/home/|dotfiles|dulalm5|\bmm4\b|\bms5\b|agentbox" \
-    README.md scripts silicon baselines tests pyproject.toml 2>/dev/null; then
-    echo "FAIL: private path, email, or host reference detected!" >&2
+# Scan ALL git-tracked text files (including this script, data/, LICENSE, uv.lock) using generic patterns only.
+if git ls-files -z | xargs -0 grep -nE --binary-files=without-match \
+    '(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|C:\\Users\\[A-Za-z0-9._-]+|[A-Za-z0-9._%+-]+@(gmail|yahoo|outlook|hotmail|icloud|protonmail)\.[a-z]+)' \
+    2>/dev/null; then
+    echo "FAIL: local home path or personal email detected in tracked repository files!" >&2
     exit 1
 fi
-echo "  PASS: repo hygiene clean"
+echo "  PASS: full tracked-repo hygiene clean"
 
-echo "[verify 2/8] Verifying immutable Binance data manifest (read-only --verify)..."
+echo "[verify 2/8] Verifying immutable Binance data manifest (fail-closed read-only --verify)..."
 uv run python scripts/fetch_data.py --verify
 
 echo "[verify 3/8] Rebuilding raw Apple Silicon ARM64+NEON Mach-O kernel (dist/hawkes_arm64)..."
@@ -45,20 +47,23 @@ ANY_XZR=$(otool -tvj dist/hawkes_arm64 | grep -cE '(^|[^a-zA-Z0-9_])[xw]zr([^a-z
 ANY_X18=$(otool -tvj dist/hawkes_arm64 | grep -cE '(^|[^a-zA-Z0-9_])[xw]18([^a-zA-Z0-9_]|$)' || true)
 BAD_SP=$(otool -tvj dist/hawkes_arm64 | grep -E '(^|[^a-zA-Z0-9_])sp([^a-zA-Z0-9_]|$)' | grep -cvE '(add|sub)[[:space:]]+sp,[[:space:]]*sp,[[:space:]]*#|\[sp(,|\])|add[[:space:]]+x[0-9]+,[[:space:]]*sp,[[:space:]]*#' || true)
 BAD_LONG=$(otool -tvj dist/hawkes_arm64 | grep -c $'\t\.long\t' || true)
-echo "  dist/hawkes_arm64=${BIN_SIZE} B, NEON=${NEON_COUNT}, mov_sp=${MOV_SP}, xzr=${ANY_XZR}, x18=${ANY_X18}, bad_sp=${BAD_SP}, .long=${BAD_LONG}"
+BAD_UDF=$(otool -tvj dist/hawkes_arm64 | grep -cE $'\tudf([[:space:]]|$)' || true)
+echo "  dist/hawkes_arm64=${BIN_SIZE} B, NEON=${NEON_COUNT}, mov_sp=${MOV_SP}, xzr=${ANY_XZR}, x18=${ANY_X18}, bad_sp=${BAD_SP}, .long=${BAD_LONG}, udf=${BAD_UDF}"
 test "$NEON_COUNT" -ge 250
 test "$MOV_SP" -eq 0
 test "$ANY_XZR" -eq 0
 test "$ANY_X18" -eq 0
 test "$BAD_SP" -eq 0
 test "$BAD_LONG" -eq 0
+test "$BAD_UDF" -eq 0
 echo "  PASS: binary hygiene and disassembly audit clean"
 
 echo "[verify 5/8] Compiling matched Scalar-C and NEON-C baselines (-Wall -Wextra -Werror)..."
 mkdir -p build
 clang -O3 -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror baselines/c/hawkes_c.c -lm -o build/hawkes_c_scalar
 clang -O3 -Wall -Wextra -Werror baselines/c/hawkes_c_simd.c -lm -o build/hawkes_c_simd
-echo "  PASS: C baselines compiled cleanly"
+clang -arch x86_64 -fsyntax-only -Wall -Wextra -Werror baselines/c/hawkes_c.c
+echo "  PASS: C baselines compiled cleanly (including portable x86_64 syntax check on hawkes_c.c)"
 
 echo "[verify 6/8] Running full pytest parity, --test-math ULP, and exact exit-code suite..."
 uv run pytest -v tests/
@@ -76,13 +81,13 @@ assert pathlib.Path("assets/header.jpg").stat().st_size > 20000
 print(f"  PASS: benchmark_results.json matches dist/hawkes_arm64 sha256={actual_sha[:16]}... and assets present")
 PY
 
-echo "[verify 8/8] Verifying git author configuration..."
+echo "[verify 8/8] Verifying git noreply author configuration..."
 GIT_EMAIL=$(git config user.email || true)
-if [ "$GIT_EMAIL" != "deluair@users.noreply.github.com" ]; then
-    echo "FAIL: git user.email must be deluair@users.noreply.github.com (got: $GIT_EMAIL)" >&2
+if ! printf '%s\n' "$GIT_EMAIL" | grep -qE '^[^@]+@users\.noreply\.github\.com$'; then
+    echo "FAIL: git user.email must be a GitHub noreply address (*@users.noreply.github.com)" >&2
     exit 1
 fi
-echo "  PASS: git user.email=$GIT_EMAIL"
+echo "  PASS: git user.email uses GitHub noreply address"
 
 echo ""
 echo "============================================================"
