@@ -61,7 +61,7 @@ echo "  PASS: binary hygiene and disassembly audit clean"
 echo "[verify 5/8] Compiling matched Scalar-C and NEON-C baselines (-Wall -Wextra -Werror)..."
 mkdir -p build
 clang -O3 -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror baselines/c/hawkes_c.c -lm -o build/hawkes_c_scalar
-clang -O3 -Wall -Wextra -Werror baselines/c/hawkes_c_simd.c -lm -o build/hawkes_c_simd
+clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/hawkes_c_simd.c -lm -o build/hawkes_c_simd
 clang -arch x86_64 -fsyntax-only -Wall -Wextra -Werror baselines/c/hawkes_c.c
 echo "  PASS: C baselines compiled cleanly (including portable x86_64 syntax check on hawkes_c.c)"
 
