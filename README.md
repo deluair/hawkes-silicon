@@ -181,7 +181,7 @@ To re-run benchmarks and regenerate both visual assets from scratch:
 
 ```bash
 uv run python scripts/benchmark.py
-uv run python scripts/generate_assets.py
+uv run scripts/generate_assets.py
 ```
 
 To re-download live Binance data from upstream and rebuild `data/manifest.json`:

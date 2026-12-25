@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "matplotlib>=3.9",
+#     "numpy>=2.0",
+#     "pillow>=10.0",
+# ]
+# ///
 """Generate dark-mode 4-panel benchmark & microstructure figure (`assets/hawkes_benchmark.png`)
 and clean dark-mode hero banner (`assets/header.jpg`) exclusively from `data/benchmark_results.json`.
 
